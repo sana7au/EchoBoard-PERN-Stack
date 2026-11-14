@@ -1,0 +1,528 @@
+import { useEffect, useRef, useState } from 'react'
+import { BadgeCheck, Eye, Info, KeyRound, Lock, X } from 'lucide-react'
+import { useAuth } from '../context/AuthContext.jsx'
+import { ApiError, api } from '../lib/api.js'
+import { useFocusTrap } from '../lib/useFocusTrap.js'
+
+const inputClass =
+  'w-full rounded-xl border border-[#e7e1d3] bg-off-white px-4 py-3 text-text-main placeholder:text-text-muted/70 focus:border-deep-teal focus:outline-none focus:ring-2 focus:ring-bright-teal/60'
+
+const primaryButton =
+  'w-full rounded-full bg-deep-teal px-6 py-3 text-base font-semibold text-white transition hover:bg-ink-teal disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal'
+
+const secondaryButton =
+  'w-full rounded-full border-2 border-deep-teal bg-white px-6 py-2.5 text-base font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal'
+
+const linkButton =
+  'text-sm font-semibold text-deep-teal underline underline-offset-4 hover:text-ink-teal disabled:cursor-not-allowed disabled:opacity-50 disabled:no-underline'
+
+// Live hint under the email field: always an icon plus a text label, never color alone
+const HINT_STYLES = {
+  student: { Icon: BadgeCheck, color: '#009E73' },
+  guest: { Icon: Eye, color: '#8C8573' },
+  invalid: { Icon: Info, color: '#D55E00' }
+}
+
+function HintLine({ hint }) {
+  if (!hint) {
+    return <p className="mt-2 min-h-6 text-sm" aria-live="polite" />
+  }
+
+  const style = HINT_STYLES[hint.status] || HINT_STYLES.invalid
+  const Icon = style.Icon
+
+  return (
+    <p className="mt-2 flex min-h-6 items-start gap-2 text-sm text-text-main" aria-live="polite">
+      <Icon size={16} className="mt-0.5 shrink-0" style={{ color: style.color }} aria-hidden="true" />
+      <span>{hint.message}</span>
+    </p>
+  )
+}
+
+export default function AuthGateModal() {
+  const { gate } = useAuth()
+
+  if (!gate.open) return null
+
+  // A new key for every opening, so the form always starts fresh
+  return <GateDialog key={gate.session} />
+}
+
+function GateDialog() {
+  const { gate, user, closeGate, completeAuth } = useAuth()
+  const dialogRef = useRef(null)
+
+  useFocusTrap(dialogRef, true, closeGate)
+
+  const [mode, setMode] = useState(gate.mode) // 'join' | 'login'
+  const [step, setStep] = useState(gate.view === 'guest' ? 'blocked' : 'email') // 'email' | 'otp' | 'blocked'
+  const [blockedRole, setBlockedRole] = useState(user ? user.role : 'guest')
+
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
+  const [hint, setHint] = useState(null)
+  const [error, setError] = useState('')
+  const [info, setInfo] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [cooldown, setCooldown] = useState(0)
+
+  // Live email hint: waits 400 ms after typing stops, then asks the server
+  useEffect(() => {
+    const value = email.trim()
+    if (!value) return undefined
+
+    const controller = new AbortController()
+
+    const timer = setTimeout(async () => {
+      try {
+        const data = await api('/auth/check-email', {
+          method: 'POST',
+          auth: false,
+          body: { email: value },
+          signal: controller.signal
+        })
+        setHint({ for: value, status: data.status, message: data.message })
+      } catch (err) {
+        if (err.name !== 'AbortError') setHint(null)
+      }
+    }, 400)
+
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [email])
+
+  // Resend countdown (one tick per second)
+  useEffect(() => {
+    if (cooldown <= 0) return undefined
+    const timer = setTimeout(() => setCooldown((current) => current - 1), 1000)
+    return () => clearTimeout(timer)
+  }, [cooldown])
+
+  const trimmedEmail = email.trim()
+  const currentHint = trimmedEmail && hint && hint.for === trimmedEmail ? hint : null
+
+  const startCooldown = (seconds) => setCooldown(Math.max(0, Number(seconds) || 0))
+
+  const finish = (token, nextUser) => {
+    const outcome = completeAuth(token, nextUser)
+
+    if (outcome === 'locked') {
+      setBlockedRole(nextUser.role)
+      setStep('blocked')
+    }
+  }
+
+  const switchToJoin = () => {
+    setMode('join')
+    setEmail('')
+    setPassword('')
+    setCode('')
+    setError('')
+    setInfo('')
+    setStep('email')
+  }
+
+  const toggleMode = () => {
+    setMode((current) => (current === 'join' ? 'login' : 'join'))
+    setError('')
+    setInfo('')
+  }
+
+  // The account exists but the email was never verified: send a fresh code and go to the OTP step
+  const goToVerification = async (cleanEmail) => {
+    try {
+      const data = await api('/auth/resend-otp', {
+        method: 'POST',
+        auth: false,
+        body: { email: cleanEmail }
+      })
+      startCooldown(data.resendAfterSeconds)
+      setInfo('Your email is not verified yet. We sent you a new code.')
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'OTP_COOLDOWN') {
+        startCooldown(err.details.retryAfterSeconds)
+        setInfo('A code was sent a moment ago. Enter it below.')
+      } else {
+        setError(err.message || 'Something went wrong. Please try again.')
+        return
+      }
+    }
+
+    setCode('')
+    setStep('otp')
+  }
+
+  const submitEmail = async (event) => {
+    event.preventDefault()
+    if (busy) return
+
+    setError('')
+    setInfo('')
+
+    const cleanEmail = email.trim().toLowerCase()
+
+    if (!cleanEmail || !password) {
+      setError('Enter your email and password.')
+      return
+    }
+
+    if (mode === 'join' && password.length < 8) {
+      setError('Password must be at least 8 characters.')
+      return
+    }
+
+    setBusy(true)
+
+    try {
+      if (mode === 'join') {
+        const data = await api('/auth/register', {
+          method: 'POST',
+          auth: false,
+          body: { email: cleanEmail, password }
+        })
+
+        setEmail(cleanEmail)
+        setCode('')
+        startCooldown(data.resendAfterSeconds)
+        setInfo(`We sent a 6-digit code to ${data.email}.`)
+        setStep('otp')
+      } else {
+        const data = await api('/auth/login', {
+          method: 'POST',
+          auth: false,
+          body: { email: cleanEmail, password }
+        })
+
+        finish(data.token, data.user)
+      }
+    } catch (err) {
+      if (!(err instanceof ApiError)) {
+        setError('Something went wrong. Please try again.')
+      } else if (err.code === 'EMAIL_EXISTS') {
+        setMode('login')
+        setError('An account with this email already exists. Log in with your password.')
+      } else if (err.code === 'OTP_COOLDOWN') {
+        setEmail(cleanEmail)
+        startCooldown(err.details.retryAfterSeconds)
+        setInfo('A code was sent a moment ago. Enter it below.')
+        setCode('')
+        setStep('otp')
+      } else if (err.code === 'NOT_VERIFIED') {
+        setEmail(cleanEmail)
+        await goToVerification(cleanEmail)
+      } else {
+        setError(err.message)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitCode = async (event) => {
+    event.preventDefault()
+    if (busy) return
+
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit code.')
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/verify-otp', {
+        method: 'POST',
+        auth: false,
+        body: { email: email.trim().toLowerCase(), code }
+      })
+
+      finish(data.token, data.user)
+    } catch (err) {
+      if (!(err instanceof ApiError)) {
+        setError('Something went wrong. Please try again.')
+      } else if (err.code === 'ALREADY_VERIFIED') {
+        setStep('email')
+        setMode('login')
+        setError(err.message)
+      } else {
+        // Wrong code (with attempts left), too many attempts, or expired code
+        setCode('')
+        setError(err.message)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resend = async () => {
+    if (busy || cooldown > 0) return
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/resend-otp', {
+        method: 'POST',
+        auth: false,
+        body: { email: email.trim().toLowerCase() }
+      })
+
+      startCooldown(data.resendAfterSeconds)
+      setCode('')
+      setInfo('A new code has been sent.')
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'OTP_COOLDOWN') {
+        startCooldown(err.details.retryAfterSeconds)
+      }
+      setError(err.message || 'Something went wrong. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Titles
+  // ------------------------------------------------------------------
+  let title = mode === 'join' ? 'Join EchoBoard' : 'Welcome back'
+  let TitleIcon = Lock
+
+  if (step === 'otp') {
+    title = 'Check your email'
+    TitleIcon = KeyRound
+  } else if (step === 'blocked') {
+    title = blockedRole === 'guest' ? 'View-only mode' : 'Not available for your role'
+    TitleIcon = Eye
+  }
+
+  const actionText = gate.actionLabel ? `"${gate.actionLabel}"` : 'this action'
+
+  return (
+    <div className="fixed inset-0 z-60 flex items-end justify-center p-4 sm:items-center">
+      <div
+        className="ui-fade absolute inset-0 bg-ink-teal/50 backdrop-blur-sm"
+        onClick={closeGate}
+        aria-hidden="true"
+      />
+
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gate-title"
+        className="ui-slide-up relative max-h-[92svh] w-full max-w-md overflow-y-auto rounded-2xl border border-[#e7e1d3] bg-white p-6 shadow-2xl"
+      >
+        <button
+          type="button"
+          onClick={closeGate}
+          aria-label="Close"
+          className="absolute right-3 top-3 rounded-full p-2 text-text-muted transition hover:bg-mist"
+        >
+          <X size={20} aria-hidden="true" />
+        </button>
+
+        <div className="flex items-center gap-3 pr-8">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-mist text-deep-teal">
+            <TitleIcon size={22} aria-hidden="true" />
+          </span>
+          <h2 id="gate-title" className="font-heading text-2xl font-bold text-ink-teal">
+            {title}
+          </h2>
+        </div>
+
+        {/* ---------------- Step: email and password ---------------- */}
+        {step === 'email' && (
+          <form onSubmit={submitEmail} noValidate className="mt-4 space-y-4">
+            <p className="text-sm text-text-muted">
+              {gate.notice ||
+                (mode === 'join'
+                  ? 'Use your university email to post, vote and follow issues. Any other email gets a view-only guest account.'
+                  : 'Log in to continue.')}
+            </p>
+
+            <div>
+              <label htmlFor="gate-email" className="mb-1.5 block text-sm font-semibold text-ink-teal">
+                Email
+              </label>
+              <input
+                id="gate-email"
+                type="email"
+                autoComplete="email"
+                inputMode="email"
+                placeholder="you@students.university.edu"
+                value={email}
+                onChange={(event) => {
+                  setEmail(event.target.value)
+                  setError('')
+                }}
+                className={inputClass}
+                data-autofocus
+                autoFocus
+              />
+              <HintLine hint={currentHint} />
+            </div>
+
+            <div>
+              <label
+                htmlFor="gate-password"
+                className="mb-1.5 block text-sm font-semibold text-ink-teal"
+              >
+                Password
+              </label>
+              <input
+                id="gate-password"
+                type="password"
+                autoComplete={mode === 'join' ? 'new-password' : 'current-password'}
+                placeholder={mode === 'join' ? 'At least 8 characters' : 'Your password'}
+                value={password}
+                onChange={(event) => {
+                  setPassword(event.target.value)
+                  setError('')
+                }}
+                className={inputClass}
+              />
+            </div>
+
+            {error && (
+              <p role="alert" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#D55E00]" aria-hidden="true" />
+                <span>{error}</span>
+              </p>
+            )}
+
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Please wait...' : mode === 'join' ? 'Send my code' : 'Log in'}
+            </button>
+
+            <p className="text-center text-sm text-text-muted">
+              {mode === 'join' ? 'Already have an account? ' : 'New here? '}
+              <button type="button" onClick={toggleMode} className={linkButton}>
+                {mode === 'join' ? 'Log in' : 'Create an account'}
+              </button>
+            </p>
+
+            {mode === 'join' && (
+              <p className="rounded-xl bg-vanilla px-3 py-2 text-xs leading-relaxed text-text-main">
+                Privacy: your university account is used for verification, but your identity is
+                not shown with your post.
+              </p>
+            )}
+          </form>
+        )}
+
+        {/* ---------------- Step: OTP ---------------- */}
+        {step === 'otp' && (
+          <form onSubmit={submitCode} noValidate className="mt-4 space-y-4">
+            <p className="text-sm text-text-muted">
+              Enter the 6-digit code sent to <strong className="text-ink-teal">{email}</strong>. It
+              expires in 10 minutes.
+            </p>
+
+            <div>
+              <label htmlFor="gate-code" className="mb-1.5 block text-sm font-semibold text-ink-teal">
+                6-digit code
+              </label>
+              <input
+                id="gate-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="000000"
+                value={code}
+                onChange={(event) => {
+                  setCode(event.target.value.replace(/\D/g, '').slice(0, 6))
+                  setError('')
+                }}
+                className={`${inputClass} text-center text-2xl font-semibold tracking-[0.5em]`}
+                data-autofocus
+                autoFocus
+              />
+            </div>
+
+            {info && (
+              <p role="status" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#0072B2]" aria-hidden="true" />
+                <span>{info}</span>
+              </p>
+            )}
+
+            {error && (
+              <p role="alert" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#D55E00]" aria-hidden="true" />
+                <span>{error}</span>
+              </p>
+            )}
+
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Checking...' : 'Verify and continue'}
+            </button>
+
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={resend}
+                disabled={busy || cooldown > 0}
+                className={linkButton}
+              >
+                {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStep('email')
+                  setError('')
+                  setInfo('')
+                }}
+                className={linkButton}
+              >
+                Use a different email
+              </button>
+            </div>
+
+            {import.meta.env.DEV && (
+              <p className="rounded-xl bg-mist px-3 py-2 text-xs text-text-muted">
+                Development note: with no email service configured, the code is printed in the
+                server terminal.
+              </p>
+            )}
+          </form>
+        )}
+
+        {/* ---------------- Step: action still locked ---------------- */}
+        {step === 'blocked' && (
+          <div className="mt-4 space-y-4">
+            {blockedRole === 'guest' ? (
+              <>
+                <p className="text-sm leading-relaxed text-text-muted">
+                  Guest accounts can browse everything, but {actionText} needs a student account.
+                  The action stays locked until you verify a university email.
+                </p>
+                <button type="button" onClick={switchToJoin} className={primaryButton}>
+                  Verify a university email
+                </button>
+                <button type="button" onClick={closeGate} className={secondaryButton}>
+                  Keep browsing
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="text-sm leading-relaxed text-text-muted">
+                  {actionText} is only available to moderators and admins.
+                </p>
+                <button type="button" onClick={closeGate} className={secondaryButton}>
+                  Close
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

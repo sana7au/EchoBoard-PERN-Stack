@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
+import Navbar from '../components/Navbar.jsx'
 import {
   ArrowRight,
   BadgeCheck,
@@ -117,36 +118,6 @@ function RevealGroup({ className = '', threshold = 0.2, children }) {
 }
 
 // ------------------------------------------------------------------
-// Temporary top bar (replaced by the full navigation bar in H6)
-// Transparent over the hero, off-white with blur and a teal line after scrolling
-// ------------------------------------------------------------------
-function TopBar() {
-  const [scrolled, setScrolled] = useState(() => window.scrollY > 24)
-
-  useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 24)
-    window.addEventListener('scroll', onScroll, { passive: true })
-    return () => window.removeEventListener('scroll', onScroll)
-  }, [])
-
-  return (
-    <header
-      className={`fixed inset-x-0 top-0 z-50 border-b transition-all duration-300 ${
-        scrolled
-          ? 'border-deep-teal/30 bg-off-white/85 backdrop-blur-md'
-          : 'border-transparent bg-transparent'
-      }`}
-    >
-      <div className="mx-auto flex h-16 max-w-300 items-center px-5">
-        <Link to="/home" className="font-heading text-2xl font-bold text-ink-teal">
-          Echo<span className="text-deep-teal">Board</span>
-        </Link>
-      </div>
-    </header>
-  )
-}
-
-// ------------------------------------------------------------------
 // Hero pieces
 // ------------------------------------------------------------------
 function Wordmark() {
@@ -220,7 +191,7 @@ export default function Landing() {
 
   return (
     <div className={`lp-page ${leaving ? 'lp-leaving' : ''}`}>
-      <TopBar />
+      <Navbar transparentAtTop />
 
       {/* 1. Hero */}
       <section className="lp-hero">

@@ -273,3 +273,47 @@ body {
   .lp-ring:nth-child(3) { transform: scale(1.4); }
   .lp-ring:nth-child(4) { transform: scale(1.7); }
 }
+
+/* ------------------------------------------------------------------
+   Shared UI animations (navbar, drawer, gate modal, toasts)
+   ------------------------------------------------------------------ */
+@keyframes ui-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ui-slide-up {
+  from { opacity: 0; transform: translateY(24px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes ui-slide-left {
+  from { transform: translateX(100%); }
+  to { transform: none; }
+}
+
+@keyframes ui-panel-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes ui-toast-in {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: none; }
+}
+
+.ui-fade { animation: ui-fade 200ms ease both; }
+.ui-slide-up { animation: ui-slide-up 250ms ease both; }
+.ui-slide-left { animation: ui-slide-left 250ms ease both; }
+.ui-panel-in { animation: ui-panel-in 150ms ease both; }
+.ui-toast-in { animation: ui-toast-in 250ms ease both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-fade,
+  .ui-slide-up,
+  .ui-slide-left,
+  .ui-panel-in,
+  .ui-toast-in {
+    animation: none !important;
+  }
+}
