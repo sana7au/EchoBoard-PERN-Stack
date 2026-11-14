@@ -1,7 +1,19 @@
 @import "tailwindcss";
 
+@theme {
+  --color-deep-teal: #0f766e;
+  --color-ink-teal: #134e4a;
+  --color-bright-teal: #2dd4bf;
+  --color-mist: #e6f6f4;
+  --color-vanilla: #f6e9c9;
+  --color-off-white: #faf7f0;
+  --color-text-main: #1f2d2b;
+  --color-text-muted: #5b6f6c;
+}
+
 body {
   margin: 0;
-  font-family: Arial, sans-serif;
-  background-color: #f8faf9;
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  background-color: #faf7f0;
+  color: #1f2d2b;
 }

@@ -1,16 +1,14 @@
 import express from 'express'
 import cors from 'cors'
-import dotenv from 'dotenv'
-import pool from './config/db.js'
-
-dotenv.config()
+import pool from './db/pool.js'
+import config from './config/env.js'
 
 const app = express()
 
-app.use(cors())
+app.use(cors({ origin: config.clientOrigin }))
 app.use(express.json())
 
-// Health Check Route
+// Health check route
 app.get('/api/health', async (req, res) => {
   try {
     const result = await pool.query('SELECT NOW()')
@@ -21,7 +19,6 @@ app.get('/api/health', async (req, res) => {
       database: 'connected',
       time: result.rows[0].now
     })
-
   } catch (error) {
     console.error('Database connection error:', error.message)
 
@@ -33,9 +30,11 @@ app.get('/api/health', async (req, res) => {
   }
 })
 
-// Start Server
-const PORT = process.env.PORT || 5000
-
-app.listen(PORT, () => {
-  console.log(`EchoBoard server running on port ${PORT}`)
+// Unknown API routes return the standard error shape
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: { code: 'NOT_FOUND', message: 'Route not found' }
+  })
 })
+
+export default app

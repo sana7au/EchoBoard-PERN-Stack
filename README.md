@@ -1,11 +1,17 @@
-# FSD Project
+# EchoBoard
+
+Your campus. Your voice. Real change.
+
+Anonymous campus feedback platform (PERN: PostgreSQL, Express, React, Node.js).
 
 Project layout:
 
-- `client/` — React frontend built with Vite and Tailwind CSS.
-- `server/` — Express backend with PostgreSQL.
-- `package.json` — Root npm project metadata.
+- `client/` React frontend built with Vite and Tailwind CSS.
+- `server/` Express backend with PostgreSQL.
+- `package.json` Root scripts: `dev`, `db:reset`, `seed`.
 
-The client and server directories are scaffolding placeholders; add each app's
-dependencies and scripts in its own package manifest as the implementation
-takes shape.
+## Commands
+
+- `npm run dev` starts client (5173) and server (5000) together.
+- `npm run db:reset` drops and rebuilds the database, then seeds it.
+- `npm run seed` re-runs only the seed data.
