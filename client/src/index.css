@@ -9,11 +9,267 @@
   --color-off-white: #faf7f0;
   --color-text-main: #1f2d2b;
   --color-text-muted: #5b6f6c;
+  --font-heading: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-body: Inter, "Segoe UI", Arial, sans-serif;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   margin: 0;
-  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  font-family: var(--font-body);
   background-color: #faf7f0;
   color: #1f2d2b;
+}
+
+/* ------------------------------------------------------------------
+   Keyframes
+   ------------------------------------------------------------------ */
+@keyframes lp-letter-in {
+  from { opacity: 0; transform: translateY(0.6em); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes lp-word-in {
+  from { opacity: 0; transform: translateY(70%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes lp-ring {
+  0% { transform: scale(0.55); opacity: 0; }
+  15% { opacity: 0.55; }
+  100% { transform: scale(2.2); opacity: 0; }
+}
+
+@keyframes lp-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-14px); }
+}
+
+@keyframes lp-pulse-once {
+  0% { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.7); }
+  70% { box-shadow: 0 0 0 20px rgba(45, 212, 191, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0); }
+}
+
+@keyframes lp-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ------------------------------------------------------------------
+   Page fade (Enter EchoBoard fades the page out in about 400 ms)
+   ------------------------------------------------------------------ */
+.lp-page {
+  transition: opacity 400ms ease;
+}
+
+.lp-leaving {
+  opacity: 0;
+}
+
+.lp-page-in {
+  animation: lp-fade-in 400ms ease both;
+}
+
+/* ------------------------------------------------------------------
+   Hero
+   ------------------------------------------------------------------ */
+.lp-hero {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100svh;
+  overflow: hidden;
+  padding: 6rem 1.25rem 4rem;
+  background: linear-gradient(180deg, #a7e3da 0%, #e6f6f4 50%, #faf7f0 100%);
+}
+
+.lp-rings {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  animation: lp-float 9s ease-in-out infinite;
+}
+
+.lp-ring {
+  position: absolute;
+  width: min(55vw, 480px);
+  aspect-ratio: 1;
+  border-radius: 9999px;
+  border: 2px solid rgba(15, 118, 110, 0.35);
+  background: radial-gradient(circle, rgba(45, 212, 191, 0.12), transparent 65%);
+  animation: lp-ring 6s ease-out infinite both;
+}
+
+.lp-letter {
+  display: inline-block;
+  animation: lp-letter-in 600ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+/* Rotating word: every word sits in the same grid cell, so the width never jumps */
+.lp-word-slot {
+  display: inline-grid;
+  vertical-align: bottom;
+  white-space: nowrap;
+  text-align: center;
+  color: #0f766e;
+  font-weight: 600;
+}
+
+.lp-word {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+
+.lp-word-active {
+  visibility: visible;
+  animation: lp-word-in 500ms ease both;
+}
+
+/* ------------------------------------------------------------------
+   Reveal on scroll (the RevealGroup wrapper adds .is-visible once)
+   ------------------------------------------------------------------ */
+.lp-reveal {
+  opacity: 0;
+  transform: translateY(24px);
+  transition: opacity 600ms ease, transform 600ms ease;
+  transition-delay: var(--lp-delay, 0ms);
+}
+
+.is-visible .lp-reveal {
+  opacity: 1;
+  transform: none;
+}
+
+.lp-pop {
+  opacity: 0;
+  transform: scale(0.5);
+  transition: opacity 500ms ease, transform 500ms cubic-bezier(0.2, 1.2, 0.3, 1);
+  transition-delay: var(--lp-delay, 0ms);
+}
+
+.is-visible .lp-pop {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Teal line that draws itself from card to card */
+.lp-line {
+  position: absolute;
+  z-index: 0;
+  background: #0f766e;
+}
+
+.lp-line-h {
+  left: 12.5%;
+  right: 12.5%;
+  top: 52px;
+  height: 2px;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 1400ms ease 300ms;
+}
+
+.is-visible .lp-line-h {
+  transform: scaleX(1);
+}
+
+.lp-line-v {
+  left: 50%;
+  top: 52px;
+  bottom: 52px;
+  width: 2px;
+  transform: translateX(-50%) scaleY(0);
+  transform-origin: top;
+  transition: transform 1400ms ease 300ms;
+}
+
+.is-visible .lp-line-v {
+  transform: translateX(-50%) scaleY(1);
+}
+
+/* ------------------------------------------------------------------
+   Cards and tiles (white, 16 px corners, warm border, teal-tinted shadow)
+   ------------------------------------------------------------------ */
+.lp-card {
+  background: #ffffff;
+  border: 1px solid #e7e1d3;
+  border-radius: 16px;
+  box-shadow: 0 8px 24px rgba(19, 78, 74, 0.08);
+}
+
+.lp-tile {
+  transition: transform 250ms ease, box-shadow 250ms ease;
+}
+
+.lp-tile:hover {
+  transform: perspective(700px) rotateX(3deg) rotateY(-4deg) translateY(-6px);
+  box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.6), 0 16px 36px rgba(45, 212, 191, 0.35);
+}
+
+/* Final button pulses gently once when the band enters the screen */
+.is-visible .lp-pulse {
+  animation: lp-pulse-once 1200ms ease 400ms 1 both;
+}
+
+/* ------------------------------------------------------------------
+   Reduced motion: every animation off, content simply appears
+   ------------------------------------------------------------------ */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .lp-letter,
+  .lp-word-active,
+  .lp-ring,
+  .lp-rings,
+  .lp-page-in,
+  .is-visible .lp-pulse {
+    animation: none !important;
+  }
+
+  .lp-page {
+    transition: none;
+  }
+
+  .lp-reveal,
+  .lp-pop {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  .lp-line-h {
+    transform: none;
+    transition: none;
+  }
+
+  .lp-line-v {
+    transform: translateX(-50%);
+    transition: none;
+  }
+
+  .lp-tile,
+  .lp-tile:hover {
+    transition: none;
+    transform: none;
+  }
+
+  .lp-ring {
+    opacity: 0.25;
+  }
+
+  .lp-ring:nth-child(1) { transform: scale(0.8); }
+  .lp-ring:nth-child(2) { transform: scale(1.1); }
+  .lp-ring:nth-child(3) { transform: scale(1.4); }
+  .lp-ring:nth-child(4) { transform: scale(1.7); }
 }
