@@ -137,7 +137,7 @@ function TopBar() {
           : 'border-transparent bg-transparent'
       }`}
     >
-      <div className="mx-auto flex h-16 max-w-[1200px] items-center px-5">
+      <div className="mx-auto flex h-16 max-w-300 items-center px-5">
         <Link to="/home" className="font-heading text-2xl font-bold text-ink-teal">
           Echo<span className="text-deep-teal">Board</span>
         </Link>
@@ -255,7 +255,7 @@ export default function Landing() {
 
       {/* 2. How a voice becomes a fix */}
       <section id="how" className="scroll-mt-16 px-5 py-20">
-        <div className="mx-auto max-w-[1200px]">
+        <div className="mx-auto max-w-300">
           <h2 className="text-center font-heading text-3xl font-bold text-ink-teal md:text-4xl">
             How a voice becomes a fix
           </h2>
@@ -291,7 +291,7 @@ export default function Landing() {
 
       {/* 3. Verified, never exposed */}
       <section className="bg-mist px-5 py-20">
-        <div className="mx-auto max-w-[1200px]">
+        <div className="mx-auto max-w-300">
           <h2 className="text-center font-heading text-3xl font-bold text-ink-teal md:text-4xl">
             Verified, never exposed
           </h2>
@@ -322,7 +322,7 @@ export default function Landing() {
 
       {/* 4. What you can do here (no live data) */}
       <section className="px-5 py-20">
-        <div className="mx-auto max-w-[1200px]">
+        <div className="mx-auto max-w-300">
           <h2 className="text-center font-heading text-3xl font-bold text-ink-teal md:text-4xl">
             What you can do here
           </h2>
@@ -363,7 +363,7 @@ export default function Landing() {
 
       {/* 6. Footer */}
       <footer className="bg-ink-teal text-white/80">
-        <div className="mx-auto grid max-w-[1200px] gap-8 px-5 py-12 md:grid-cols-3">
+        <div className="mx-auto grid max-w-300 gap-8 px-5 py-12 md:grid-cols-3">
           <div>
             <p className="font-heading text-2xl font-bold text-white">EchoBoard</p>
             <p className="mt-2 text-sm">Your campus. Your voice. Real change.</p>
