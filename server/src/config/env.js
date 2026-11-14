@@ -7,11 +7,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // Always load server/.env no matter which folder the command is run from
 dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true })
 
-const required = ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT']
+const required = ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT', 'JWT_SECRET']
 const missing = required.filter((key) => !process.env[key])
 
 if (missing.length > 0) {
   throw new Error(`Missing environment variables in server/.env: ${missing.join(', ')}`)
+}
+
+if (process.env.JWT_SECRET.length < 32) {
+  throw new Error('JWT_SECRET must be at least 32 characters long.')
 }
 
 const toInt = (value, fallback) => {
@@ -34,6 +38,22 @@ const config = {
     database: process.env.DB_NAME,
     password: String(process.env.DB_PASSWORD),
     port: toInt(process.env.DB_PORT, 5432)
+  },
+  jwt: {
+    secret: process.env.JWT_SECRET,
+    expiresIn: '2h'
+  },
+  otp: {
+    expiryMinutes: 10,
+    maxAttempts: 5,
+    resendSeconds: 60
+  },
+  mail: {
+    host: process.env.SMTP_HOST || '',
+    port: toInt(process.env.SMTP_PORT, 587),
+    user: process.env.SMTP_USER || '',
+    pass: process.env.SMTP_PASS || '',
+    from: process.env.MAIL_FROM || 'EchoBoard <no-reply@echoboard.local>'
   },
   minGroupSize: toInt(process.env.MIN_GROUP_SIZE, 5),
   clusterThreshold: toFloat(process.env.CLUSTER_THRESHOLD, 0.35),
