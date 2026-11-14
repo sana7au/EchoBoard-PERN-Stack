@@ -1,13 +1,35 @@
 import express from 'express'
 import cors from 'cors'
+import helmet from 'helmet'
 import pool from './db/pool.js'
 import config from './config/env.js'
 import authRouter from './routes/auth.js'
+import testRouter from './routes/test.js'
+import { authLimiter } from './middleware/rateLimit.js'
+import { notFound, errorHandler } from './middleware/errors.js'
 
 const app = express()
 
-app.use(cors({ origin: config.clientOrigin }))
-app.use(express.json())
+// Security headers
+app.use(helmet())
+
+// CORS whitelist: only the origins listed in CLIENT_ORIGIN
+app.use(
+  cors({
+    origin(origin, callback) {
+      // No Origin header means PowerShell, curl or server to server calls
+      if (!origin || config.clientOrigins.includes(origin)) {
+        return callback(null, true)
+      }
+
+      const error = new Error('Origin not allowed')
+      error.code = 'CORS_BLOCKED'
+      return callback(error)
+    }
+  })
+)
+
+app.use(express.json({ limit: '100kb' }))
 
 // Health check route
 app.get('/api/health', async (req, res) => {
@@ -32,31 +54,15 @@ app.get('/api/health', async (req, res) => {
 })
 
 // Routes
-app.use('/api/auth', authRouter)
+app.use('/api/auth', authLimiter, authRouter)
 
-// Unknown API routes return the standard error shape
-app.use('/api', (req, res) => {
-  res.status(404).json({
-    error: { code: 'NOT_FOUND', message: 'Route not found' }
-  })
-})
+// Temporary guard test routes (removed in H40, never mounted in production)
+if (config.nodeEnv !== 'production') {
+  app.use('/api/test', testRouter)
+}
 
-// Last-resort error handler (always JSON)
-app.use((error, req, res, next) => {
-  if (res.headersSent) {
-    return next(error)
-  }
-
-  if (error.type === 'entity.parse.failed') {
-    return res.status(400).json({
-      error: { code: 'INVALID_JSON', message: 'Request body is not valid JSON.' }
-    })
-  }
-
-  console.error('Unhandled error:', error.message)
-  return res.status(500).json({
-    error: { code: 'SERVER_ERROR', message: 'Something went wrong on the server.' }
-  })
-})
+// Unknown API routes and all errors use the standard error shape
+app.use('/api', notFound)
+app.use(errorHandler)
 
 export default app

@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // Always load server/.env no matter which folder the command is run from
 dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true })
 
-const required = ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT', 'JWT_SECRET']
+const required = ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT', 'JWT_SECRET', 'HMAC_SECRET']
 const missing = required.filter((key) => !process.env[key])
 
 if (missing.length > 0) {
@@ -15,7 +15,15 @@ if (missing.length > 0) {
 }
 
 if (process.env.JWT_SECRET.length < 32) {
-  throw new Error('JWT_SECRET must be at least 32 characters long.')
+  throw new Error('JWT_SECRET must be at least 32 characters long.');
+}
+
+if (process.env.HMAC_SECRET.length < 32) {
+  throw new Error('HMAC_SECRET must be at least 32 characters long.')
+}
+
+if (process.env.HMAC_SECRET === process.env.JWT_SECRET) {
+  throw new Error('HMAC_SECRET must be different from JWT_SECRET.')
 }
 
 const toInt = (value, fallback) => {
@@ -31,7 +39,10 @@ const toFloat = (value, fallback) => {
 const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: toInt(process.env.PORT, 5000),
-  clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+  clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
   db: {
     user: process.env.DB_USER,
     host: process.env.DB_HOST,
@@ -42,6 +53,11 @@ const config = {
   jwt: {
     secret: process.env.JWT_SECRET,
     expiresIn: '2h'
+  },
+  hmacSecret: process.env.HMAC_SECRET,
+  rateLimit: {
+    authWindowMs: 15 * 60 * 1000,
+    authMax: toInt(process.env.AUTH_RATE_LIMIT_MAX, 100)
   },
   otp: {
     expiryMinutes: 10,

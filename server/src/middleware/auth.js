@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken'
 import pool from '../db/pool.js'
 import config from '../config/env.js'
+import { authorHash } from '../utils/hmac.js'
 
 function unauthorized(res, code, message) {
   return res.status(401).json({ error: { code, message } })
@@ -41,6 +42,60 @@ export async function requireAuth(req, res, next) {
     return next()
   } catch (error) {
     console.error('Auth check failed:', error.message)
+    return res.status(500).json({
+      error: { code: 'SERVER_ERROR', message: 'Something went wrong on the server.' }
+    })
+  }
+}
+
+export function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return unauthorized(res, 'NO_TOKEN', 'Please log in first.')
+    }
+
+    if (allowedRoles.includes(req.user.role)) {
+      return next()
+    }
+
+    if (req.user.role === 'guest') {
+      return res.status(403).json({
+        error: {
+          code: 'GUEST_VIEW_ONLY',
+          message: 'This account is view only. Verify a university email to take part.'
+        }
+      })
+    }
+
+    return res.status(403).json({
+      error: { code: 'FORBIDDEN', message: 'You do not have permission to do this.' }
+    })
+  }
+}
+
+export const requireStudent = requireRole('student', 'moderator', 'admin')
+export const requireStaff = requireRole('moderator', 'admin')
+export const requireAdmin = requireRole('admin')
+
+export async function checkNotBanned(req, res, next) {
+  if (!req.user) {
+    return unauthorized(res, 'NO_TOKEN', 'Please log in first.')
+  }
+
+  try {
+    const hash = authorHash(req.user.id)
+    const result = await pool.query('SELECT 1 FROM banned_pseudonyms WHERE author_hash = $1', [hash])
+
+    if (result.rowCount > 0) {
+      return res.status(403).json({
+        error: { code: 'BANNED', message: 'This account is no longer allowed to take part.' }
+      })
+    }
+
+    req.authorHash = hash
+    return next()
+  } catch (error) {
+    console.error('Banned check failed:', error.message)
     return res.status(500).json({
       error: { code: 'SERVER_ERROR', message: 'Something went wrong on the server.' }
     })
