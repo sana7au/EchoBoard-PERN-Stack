@@ -5,6 +5,7 @@ import pool from './db/pool.js'
 import config from './config/env.js'
 import authRouter from './routes/auth.js'
 import testRouter from './routes/test.js'
+import postsRouter from './routes/posts.js'
 import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
 
@@ -55,6 +56,7 @@ app.get('/api/health', async (req, res) => {
 
 // Routes
 app.use('/api/auth', authLimiter, authRouter)
+app.use('/api/posts', postsRouter)
 
 // Temporary guard test routes (removed in H40, never mounted in production)
 if (config.nodeEnv !== 'production') {

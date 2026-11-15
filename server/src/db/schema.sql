@@ -81,3 +81,67 @@ CREATE TABLE banned_pseudonyms (
   banned_by    UUID REFERENCES users(id) ON DELETE SET NULL,
   banned_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- ---------------------------------------------------------------
+-- Group B: Feedback (H7)
+-- ---------------------------------------------------------------
+
+-- posts
+-- No user_id column at all: only the one-way author_hash.
+-- cluster_id has no foreign key yet. H25 adds it once the clusters table exists.
+-- Status 'deleted' is a soft delete so deleted posts still count toward the hourly limit.
+CREATE TABLE posts (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  author_hash      TEXT        NOT NULL,
+  category         VARCHAR(20) NOT NULL,
+  target           VARCHAR(100) NOT NULL,
+  rating           SMALLINT    NOT NULL,
+  content          TEXT        NOT NULL,
+  sentiment_label  VARCHAR(10) NOT NULL DEFAULT 'neutral',
+  sentiment_score  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  status           VARCHAR(10) NOT NULL DEFAULT 'published',
+  hold_reason      TEXT,
+  department_id    UUID REFERENCES departments(id) ON DELETE SET NULL,
+  building_id      UUID REFERENCES buildings(id) ON DELETE SET NULL,
+  floor            VARCHAR(20),
+  room             VARCHAR(30),
+  cluster_id       UUID,
+  editable_until   TIMESTAMPTZ NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT posts_category_check CHECK (category IN ('course', 'facility', 'event', 'faculty', 'other')),
+  CONSTRAINT posts_rating_check CHECK (rating BETWEEN 1 AND 5),
+  CONSTRAINT posts_content_length_check CHECK (CHAR_LENGTH(content) <= 1000),
+  CONSTRAINT posts_status_check CHECK (status IN ('published', 'held', 'rejected', 'deleted')),
+  CONSTRAINT posts_sentiment_check CHECK (sentiment_label IN ('positive', 'neutral', 'negative'))
+);
+
+-- post_votes: one me-too per person per post (primary key)
+CREATE TABLE post_votes (
+  post_id        UUID        NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  activity_hash  TEXT        NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (post_id, activity_hash)
+);
+
+-- post_reports: one report per person per post
+CREATE TABLE post_reports (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  post_id        UUID        NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  reporter_hash  TEXT        NOT NULL,
+  reason         TEXT        NOT NULL,
+  status         VARCHAR(10) NOT NULL DEFAULT 'open',
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT post_reports_unique UNIQUE (post_id, reporter_hash),
+  CONSTRAINT post_reports_status_check CHECK (status IN ('open', 'actioned', 'dismissed')),
+  CONSTRAINT post_reports_reason_length_check CHECK (CHAR_LENGTH(reason) <= 500)
+);
+
+-- Indexes (plan Section 7.4)
+CREATE INDEX idx_posts_feed ON posts (created_at DESC, id DESC);
+CREATE INDEX idx_posts_status_created ON posts (status, created_at);
+CREATE INDEX idx_posts_department_created ON posts (department_id, created_at);
+CREATE INDEX idx_posts_building ON posts (building_id);
+CREATE INDEX idx_posts_cluster ON posts (cluster_id);
+CREATE INDEX idx_posts_author_created ON posts (author_hash, created_at);
+CREATE INDEX idx_posts_content_trgm ON posts USING gin (content gin_trgm_ops);
+CREATE INDEX idx_post_reports_post ON post_reports (post_id);

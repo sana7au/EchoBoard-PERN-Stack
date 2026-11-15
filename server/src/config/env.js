@@ -74,6 +74,8 @@ const config = {
   minGroupSize: toInt(process.env.MIN_GROUP_SIZE, 5),
   clusterThreshold: toFloat(process.env.CLUSTER_THRESHOLD, 0.35),
   editWindowMinutes: toInt(process.env.EDIT_WINDOW_MINUTES, 10),
+  postsPerHour: toInt(process.env.POSTS_PER_HOUR, 5),
+  duplicateSimilarity: toFloat(process.env.DUPLICATE_SIMILARITY, 0.8),
   demoPassword: process.env.DEMO_PASSWORD || 'Demo@1234'
 }
 
