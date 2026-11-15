@@ -5,6 +5,7 @@ import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 import { checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { cleanText, findBannedWords, maskPersonalDetails } from '../utils/mask.js'
+import { scorePost } from '../utils/sentiment.js'
 
 const router = Router()
 
@@ -90,6 +91,7 @@ function formatPost(row) {
     rating: row.rating,
     content: row.content,
     status: row.status,
+    sentiment: row.sentiment_label,
     buildingId: row.building_id,
     floor: row.floor,
     room: row.room,
@@ -99,7 +101,7 @@ function formatPost(row) {
 }
 
 const RETURNING_COLUMNS =
-  'id, category, target, rating, content, status, building_id, floor, room, editable_until, created_at'
+  'id, category, target, rating, content, status, sentiment_label, building_id, floor, room, editable_until, created_at'
 
 // ---------------------------------------------------------------
 // Helpers
@@ -130,6 +132,7 @@ function holdReasonFor(words) {
 async function loadEditablePost(postId, authorHash) {
   const result = await pool.query(
     `SELECT id, status, hold_reason, content, target, rating, building_id, department_id,
+            sentiment_label, sentiment_score,
             (editable_until <= NOW()) AS window_closed
      FROM posts
      WHERE id = $1 AND author_hash = $2 AND status IN ('published', 'held')`,
@@ -175,6 +178,10 @@ router.post('/', guards, async (req, res) => {
   // Banned words hold the post for moderation (FR8)
   const bannedWords = findBannedWords(`${maskedContent.text} ${maskedTarget.text}`)
   const isHeld = bannedWords.length > 0
+
+  // Sentiment (FR9). Scored before the transaction opens. It never throws:
+  // on any problem it returns neutral, so scoring can never block a post.
+  const sentiment = scorePost({ content: maskedContent.text, rating: data.rating })
 
   const client = await pool.connect()
   let post
@@ -246,9 +253,10 @@ router.post('/', guards, async (req, res) => {
     const inserted = await client.query(
       `INSERT INTO posts
          (author_hash, category, target, rating, content, status, hold_reason,
+          sentiment_label, sentiment_score,
           department_id, building_id, floor, room, editable_until)
        VALUES
-         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW() + ($12::int * INTERVAL '1 minute'))
+         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW() + ($14::int * INTERVAL '1 minute'))
        RETURNING ${RETURNING_COLUMNS}`,
       [
         req.authorHash,
@@ -258,6 +266,8 @@ router.post('/', guards, async (req, res) => {
         maskedContent.text,
         isHeld ? 'held' : 'published',
         isHeld ? holdReasonFor(bannedWords) : null,
+        sentiment.label,
+        sentiment.score,
         departmentId,
         building ? building.id : null,
         data.floor || null,
@@ -323,6 +333,16 @@ router.patch('/:id', guards, async (req, res) => {
     holdReason = holdReasonFor(bannedWords)
   }
 
+  // Rescore only when the text or the rating changed. A target-only edit keeps the old sentiment.
+  let sentimentLabel = post.sentiment_label
+  let sentimentScore = post.sentiment_score
+
+  if (data.content !== undefined || data.rating !== undefined) {
+    const rescored = scorePost({ content: nextContent, rating: nextRating })
+    sentimentLabel = rescored.label
+    sentimentScore = rescored.score
+  }
+
   // If the target changed, work out the department again
   let departmentId = post.department_id
 
@@ -341,12 +361,24 @@ router.patch('/:id', guards, async (req, res) => {
 
   const updated = await pool.query(
     `UPDATE posts
-     SET target = $1, rating = $2, content = $3, status = $4, hold_reason = $5, department_id = $6
-     WHERE id = $7 AND author_hash = $8
+     SET target = $1, rating = $2, content = $3, status = $4, hold_reason = $5, department_id = $6,
+         sentiment_label = $7, sentiment_score = $8
+     WHERE id = $9 AND author_hash = $10
        AND status IN ('published', 'held')
        AND editable_until > NOW()
      RETURNING ${RETURNING_COLUMNS}`,
-    [nextTarget, nextRating, nextContent, status, holdReason, departmentId, post.id, req.authorHash]
+    [
+      nextTarget,
+      nextRating,
+      nextContent,
+      status,
+      holdReason,
+      departmentId,
+      sentimentLabel,
+      sentimentScore,
+      post.id,
+      req.authorHash
+    ]
   )
 
   if (updated.rowCount === 0) {
