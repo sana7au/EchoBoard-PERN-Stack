@@ -145,3 +145,10 @@ CREATE INDEX idx_posts_cluster ON posts (cluster_id);
 CREATE INDEX idx_posts_author_created ON posts (author_hash, created_at);
 CREATE INDEX idx_posts_content_trgm ON posts USING gin (content gin_trgm_ops);
 CREATE INDEX idx_post_reports_post ON post_reports (post_id);
+
+-- H9: feed indexes (published rows only, so held and deleted posts never slow the public feed)
+CREATE INDEX IF NOT EXISTS idx_posts_pub_feed ON posts (created_at DESC, id DESC) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_posts_pub_category ON posts (category, created_at DESC, id DESC) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_posts_pub_sentiment ON posts (sentiment_label, created_at DESC, id DESC) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_posts_pub_building ON posts (building_id, created_at DESC, id DESC) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_posts_target_trgm ON posts USING gin (target gin_trgm_ops);

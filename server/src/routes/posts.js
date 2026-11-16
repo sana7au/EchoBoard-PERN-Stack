@@ -9,7 +9,7 @@ import { scorePost } from '../utils/sentiment.js'
 
 const router = Router()
 
-// Every post route needs: signed in, student or staff, and not banned.
+// Every post route that changes data needs: signed in, student or staff, and not banned.
 // checkNotBanned also sets req.authorHash (never sent to the client).
 const guards = [requireAuth, requireStudent, checkNotBanned]
 
@@ -50,7 +50,26 @@ const FIELD_MESSAGES = {
   content: 'Feedback must be 10 to 1000 characters.',
   buildingId: 'Choose a valid building.',
   floor: 'Floor must be 20 characters or fewer.',
-  room: 'Room must be 30 characters or fewer.'
+  room: 'Room must be 30 characters or fewer.',
+  q: 'Search text must be 2 to 100 characters.',
+  sentiment: 'Sentiment must be positive, neutral or negative.',
+  sort: 'Sort must be newest, oldest or top.',
+  limit: 'Limit must be a whole number from 1 to 50.',
+  cursor: 'This page link is not valid. Please reload the feed.'
+}
+
+// Validates with zod and turns the first problem into the standard error shape.
+function validate(schema, raw) {
+  const result = schema.safeParse(raw)
+
+  if (!result.success) {
+    const issue = result.error.issues[0]
+    const field = issue.path[0]
+    const message = FIELD_MESSAGES[field] || issue.message || 'Invalid request.'
+    throw new AppError(400, 'VALIDATION_ERROR', message, field ? { field } : {})
+  }
+
+  return result.data
 }
 
 // Strips HTML from the text fields, then validates. Any field not listed in the schema is ignored,
@@ -64,16 +83,7 @@ function parseBody(schema, body) {
     }
   }
 
-  const result = schema.safeParse(raw)
-
-  if (!result.success) {
-    const issue = result.error.issues[0]
-    const field = issue.path[0]
-    const message = FIELD_MESSAGES[field] || issue.message || 'Invalid request.'
-    throw new AppError(400, 'VALIDATION_ERROR', message, field ? { field } : {})
-  }
-
-  return result.data
+  return validate(schema, raw)
 }
 
 function assertPostId(id) {
@@ -82,7 +92,7 @@ function assertPostId(id) {
   }
 }
 
-// What the client receives. Never includes author_hash.
+// What the client receives after creating or editing their own post. Never includes author_hash.
 function formatPost(row) {
   return {
     id: row.id,
@@ -155,6 +165,203 @@ async function loadEditablePost(postId, authorHash) {
 
   return post
 }
+
+// ---------------------------------------------------------------
+// Feed (H9). GET /api/posts and GET /api/posts/:id are public, so visitors and guests can browse.
+// Only published posts are ever returned, and author_hash is never selected.
+// ---------------------------------------------------------------
+const SENTIMENTS = ['positive', 'neutral', 'negative']
+const SORTS = ['newest', 'oldest', 'top']
+const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?[+-]\d{2}(:\d{2})?$/
+const MAX_INT = 2147483647
+
+const feedSchema = z.object({
+  q: z.string().min(2).max(100).optional(),
+  category: z.enum(CATEGORIES).optional(),
+  sentiment: z.enum(SENTIMENTS).optional(),
+  buildingId: z.string().regex(UUID_PATTERN).optional(),
+  sort: z.enum(SORTS).default('newest'),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  cursor: z.string().max(500).optional()
+})
+
+// Empty values (for example ?q=&category=) are treated as "not set".
+function parseFeedQuery(query) {
+  const raw = {}
+
+  for (const [key, value] of Object.entries(query || {})) {
+    const text = typeof value === 'string' ? (key === 'q' ? cleanText(value) : value.trim()) : value
+
+    if (text !== '') {
+      raw[key] = text
+    }
+  }
+
+  return validate(feedSchema, raw)
+}
+
+// The cursor is the sort position of the last row, packed as opaque text. The timestamp is kept as
+// PostgreSQL text so microseconds survive the round trip (a JavaScript Date would round them).
+function encodeCursor(sort, row) {
+  const payload = { s: sort, t: row.cursor_ts, i: row.id }
+
+  if (sort === 'top') {
+    payload.u = row.upvotes
+  }
+
+  return Buffer.from(JSON.stringify(payload)).toString('base64url')
+}
+
+function decodeCursor(text, sort) {
+  const invalid = () =>
+    new AppError(400, 'INVALID_CURSOR', 'This page link is not valid. Please reload the feed.', {
+      field: 'cursor'
+    })
+
+  let payload
+
+  try {
+    payload = JSON.parse(Buffer.from(text, 'base64url').toString('utf8'))
+  } catch {
+    throw invalid()
+  }
+
+  const valid =
+    payload &&
+    typeof payload === 'object' &&
+    payload.s === sort &&
+    typeof payload.t === 'string' &&
+    TIMESTAMP_PATTERN.test(payload.t) &&
+    typeof payload.i === 'string' &&
+    UUID_PATTERN.test(payload.i) &&
+    (sort !== 'top' || (Number.isInteger(payload.u) && payload.u >= 0 && payload.u <= MAX_INT))
+
+  if (!valid) {
+    throw invalid()
+  }
+
+  return payload
+}
+
+// What a feed card needs. The me-too count is counted from post_votes only for the rows that are returned.
+const FEED_SELECT = `
+  SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label,
+         p.floor, p.room, p.building_id, b.name AS building_name,
+         p.created_at, p.created_at::text AS cursor_ts, u.upvotes
+  FROM posts p
+  LEFT JOIN buildings b ON b.id = p.building_id
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS upvotes FROM post_votes v WHERE v.post_id = p.id
+  ) u ON TRUE`
+
+function formatFeedPost(row) {
+  return {
+    id: row.id,
+    category: row.category,
+    target: row.target,
+    rating: row.rating,
+    content: row.content,
+    sentiment: row.sentiment_label,
+    upvotes: row.upvotes,
+    buildingId: row.building_id,
+    buildingName: row.building_name,
+    floor: row.floor,
+    room: row.room,
+    createdAt: row.created_at
+  }
+}
+
+// ---------------------------------------------------------------
+// GET /api/posts  (public feed)
+// Query: q, category, sentiment, buildingId, sort (newest | oldest | top), limit (1-50), cursor
+// Pagination is keyset based: the next page starts after the last row of this page, so it stays fast
+// and stable even when new posts arrive while someone is scrolling.
+// ---------------------------------------------------------------
+router.get('/', async (req, res) => {
+  const query = parseFeedQuery(req.query)
+  const cursor = query.cursor ? decodeCursor(query.cursor, query.sort) : null
+
+  const params = []
+  const add = (value) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+
+  const where = [`p.status = 'published'`]
+
+  if (query.category) where.push(`p.category = ${add(query.category)}`)
+  if (query.sentiment) where.push(`p.sentiment_label = ${add(query.sentiment)}`)
+  if (query.buildingId) where.push(`p.building_id = ${add(query.buildingId)}`)
+
+  if (query.q) {
+    // Escape LIKE wildcards so a search for 50% or a_b is treated as plain text
+    const pattern = `%${query.q.replace(/[\\%_]/g, '\\$&')}%`
+    const ref = add(pattern)
+    where.push(`(p.content ILIKE ${ref} OR p.target ILIKE ${ref})`)
+  }
+
+  let orderBy
+
+  if (query.sort === 'oldest') {
+    orderBy = 'p.created_at ASC, p.id ASC'
+
+    if (cursor) {
+      where.push(`(p.created_at, p.id) > (${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`)
+    }
+  } else if (query.sort === 'top') {
+    orderBy = 'u.upvotes DESC, p.created_at DESC, p.id DESC'
+
+    if (cursor) {
+      where.push(
+        `(u.upvotes, p.created_at, p.id) < (${add(cursor.u)}::int, ${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`
+      )
+    }
+  } else {
+    orderBy = 'p.created_at DESC, p.id DESC'
+
+    if (cursor) {
+      where.push(`(p.created_at, p.id) < (${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`)
+    }
+  }
+
+  // One extra row tells us whether another page exists
+  const limitRef = add(query.limit + 1)
+
+  const result = await pool.query(
+    `${FEED_SELECT}
+     WHERE ${where.join(' AND ')}
+     ORDER BY ${orderBy}
+     LIMIT ${limitRef}`,
+    params
+  )
+
+  const hasMore = result.rows.length > query.limit
+  const rows = hasMore ? result.rows.slice(0, query.limit) : result.rows
+
+  return res.json({
+    posts: rows.map(formatFeedPost),
+    hasMore,
+    nextCursor: hasMore ? encodeCursor(query.sort, rows[rows.length - 1]) : null
+  })
+})
+
+// ---------------------------------------------------------------
+// GET /api/posts/:id  (public, published posts only)
+// H12 note: when you add GET /api/posts/mine, register it ABOVE this route.
+// ---------------------------------------------------------------
+router.get('/:id', async (req, res) => {
+  assertPostId(req.params.id)
+
+  const result = await pool.query(`${FEED_SELECT} WHERE p.id = $1 AND p.status = 'published'`, [
+    req.params.id
+  ])
+
+  if (result.rowCount === 0) {
+    throw new AppError(404, 'NOT_FOUND', 'Post not found.')
+  }
+
+  return res.json({ post: formatFeedPost(result.rows[0]) })
+})
 
 // ---------------------------------------------------------------
 // POST /api/posts  (create)
