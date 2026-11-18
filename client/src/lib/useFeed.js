@@ -27,24 +27,31 @@ const NO_MORE = { key: null, loading: false, error: '' }
  *   status 'ready'       done
  *   status 'error'       the first page failed
  * loadMore() appends the next page using the cursor from the API.
+ * patchPost(id, changes) updates one card in place (used for the optimistic me-too).
+ *
+ * viewer: the signed-in user's id (or ''). The feed is public, but when a token exists it is sent so the
+ *         server can mark which posts this person supported, reported or wrote. A new viewer reloads the feed.
+ * enabled: false while the session is still being restored, so the feed loads once with the right viewer.
  *
  * Every result is stamped with the key of the filters it was loaded for. The status is worked out from
  * that stamp, so a late answer for old filters can never show up under new ones.
  */
-export function useFeed({ q, category, sentiment, sort }) {
+export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = true }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [state, setState] = useState(EMPTY)
   const [more, setMore] = useState(NO_MORE)
   const moreController = useRef(null)
 
-  const key = `${q}|${category}|${sentiment}|${sort}|${reloadKey}`
+  const key = `${q}|${category}|${sentiment}|${sort}|${viewer}|${reloadKey}`
 
   useEffect(() => {
+    if (!enabled) return undefined
+
     const controller = new AbortController()
 
-    // The feed is public, so the token is not sent (an expired token must not interrupt browsing)
+    // silent: a stale token on this public page must not open the login window
     api(`/posts?${buildQuery({ q, category, sentiment, sort }, null)}`, {
-      auth: false,
+      silent: true,
       signal: controller.signal
     })
       .then((data) => {
@@ -59,7 +66,7 @@ export function useFeed({ q, category, sentiment, sort }) {
       controller.abort()
       if (moreController.current) moreController.current.abort()
     }
-  }, [key, q, category, sentiment, sort])
+  }, [enabled, key, q, category, sentiment, sort])
 
   const settled = state.key === key
   const status = settled ? (state.error ? 'error' : 'ready') : state.posts.length > 0 ? 'refreshing' : 'loading'
@@ -77,7 +84,7 @@ export function useFeed({ q, category, sentiment, sort }) {
 
     try {
       const data = await api(`/posts?${buildQuery({ q, category, sentiment, sort }, state.nextCursor)}`, {
-        auth: false,
+        silent: true,
         signal: controller.signal
       })
 
@@ -103,6 +110,13 @@ export function useFeed({ q, category, sentiment, sort }) {
 
   const reload = useCallback(() => setReloadKey((current) => current + 1), [])
 
+  const patchPost = useCallback((id, changes) => {
+    setState((current) => ({
+      ...current,
+      posts: current.posts.map((post) => (post.id === id ? { ...post, ...changes } : post))
+    }))
+  }, [])
+
   return {
     posts: state.posts,
     hasMore: state.hasMore,
@@ -111,6 +125,7 @@ export function useFeed({ q, category, sentiment, sort }) {
     loadingMore,
     moreError,
     loadMore,
-    reload
+    reload,
+    patchPost
   }
 }

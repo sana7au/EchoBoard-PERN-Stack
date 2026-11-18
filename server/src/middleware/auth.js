@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken'
 import pool from '../db/pool.js'
 import config from '../config/env.js'
-import { authorHash } from '../utils/hmac.js'
+import { activityHash, authorHash } from '../utils/hmac.js'
 
 function unauthorized(res, code, message) {
   return res.status(401).json({ error: { code, message } })
@@ -46,6 +46,29 @@ export async function requireAuth(req, res, next) {
       error: { code: 'SERVER_ERROR', message: 'Something went wrong on the server.' }
     })
   }
+}
+
+// For public routes that can show a little extra to a signed-in person (their own me-toos and posts).
+// A missing, expired or invalid token is simply treated as a visitor. It never produces an error.
+// Only one-way hashes are kept on req.viewer, never the user id.
+export function attachViewer(req, res, next) {
+  const header = req.headers.authorization || ''
+  const [scheme, token] = header.split(' ')
+
+  if (scheme === 'Bearer' && token) {
+    try {
+      const payload = jwt.verify(token, config.jwt.secret, { algorithms: ['HS256'] })
+
+      req.viewer = {
+        authorHash: authorHash(payload.sub),
+        activityHash: activityHash(payload.sub)
+      }
+    } catch {
+      // not a usable token: carry on as a visitor
+    }
+  }
+
+  return next()
 }
 
 export function requireRole(...allowedRoles) {
@@ -93,6 +116,7 @@ export async function checkNotBanned(req, res, next) {
     }
 
     req.authorHash = hash
+    req.activityHash = activityHash(req.user.id)
     return next()
   } catch (error) {
     console.error('Banned check failed:', error.message)

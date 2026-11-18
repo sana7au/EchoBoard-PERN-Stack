@@ -3,7 +3,7 @@ import { z } from 'zod'
 import pool from '../db/pool.js'
 import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
-import { checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
+import { attachViewer, checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { cleanText, findBannedWords, maskPersonalDetails } from '../utils/mask.js'
 import { scorePost } from '../utils/sentiment.js'
 
@@ -55,7 +55,9 @@ const FIELD_MESSAGES = {
   sentiment: 'Sentiment must be positive, neutral or negative.',
   sort: 'Sort must be newest, oldest or top.',
   limit: 'Limit must be a whole number from 1 to 50.',
-  cursor: 'This page link is not valid. Please reload the feed.'
+  cursor: 'This page link is not valid. Please reload the feed.',
+  reason: 'Choose a reason for the report.',
+  details: 'Details must be 300 characters or fewer. If you chose "Something else", please add a few words.'
 }
 
 // Validates with zod and turns the first problem into the standard error shape.
@@ -77,7 +79,7 @@ function validate(schema, raw) {
 function parseBody(schema, body) {
   const raw = { ...(body && typeof body === 'object' ? body : {}) }
 
-  for (const key of ['target', 'content', 'floor', 'room']) {
+  for (const key of ['target', 'content', 'floor', 'room', 'details']) {
     if (typeof raw[key] === 'string') {
       raw[key] = cleanText(raw[key])
     }
@@ -244,15 +246,27 @@ function decodeCursor(text, sort) {
 }
 
 // What a feed card needs. The me-too count is counted from post_votes only for the rows that are returned.
-const FEED_SELECT = `
+// supported / mine / reported are only ever true for the signed-in viewer's own hashes (null for visitors),
+// and the hashes themselves are never sent to the client.
+function feedSelect(activityRef, authorRef) {
+  return `
   SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label,
          p.floor, p.room, p.building_id, b.name AS building_name,
-         p.created_at, p.created_at::text AS cursor_ts, u.upvotes
+         p.created_at, p.created_at::text AS cursor_ts,
+         u.upvotes, u.supported,
+         COALESCE(p.author_hash = ${authorRef}::text, FALSE) AS mine,
+         (${authorRef}::text IS NOT NULL AND EXISTS (
+            SELECT 1 FROM post_reports r WHERE r.post_id = p.id AND r.reporter_hash = ${authorRef}::text
+         )) AS reported
   FROM posts p
   LEFT JOIN buildings b ON b.id = p.building_id
   LEFT JOIN LATERAL (
-    SELECT COUNT(*)::int AS upvotes FROM post_votes v WHERE v.post_id = p.id
+    SELECT COUNT(*)::int AS upvotes,
+           COALESCE(BOOL_OR(v.activity_hash = ${activityRef}::text), FALSE) AS supported
+    FROM post_votes v
+    WHERE v.post_id = p.id
   ) u ON TRUE`
+}
 
 function formatFeedPost(row) {
   return {
@@ -263,6 +277,9 @@ function formatFeedPost(row) {
     content: row.content,
     sentiment: row.sentiment_label,
     upvotes: row.upvotes,
+    supported: row.supported,
+    mine: row.mine,
+    reported: row.reported,
     buildingId: row.building_id,
     buildingName: row.building_name,
     floor: row.floor,
@@ -277,7 +294,7 @@ function formatFeedPost(row) {
 // Pagination is keyset based: the next page starts after the last row of this page, so it stays fast
 // and stable even when new posts arrive while someone is scrolling.
 // ---------------------------------------------------------------
-router.get('/', async (req, res) => {
+router.get('/', attachViewer, async (req, res) => {
   const query = parseFeedQuery(req.query)
   const cursor = query.cursor ? decodeCursor(query.cursor, query.sort) : null
 
@@ -286,6 +303,9 @@ router.get('/', async (req, res) => {
     params.push(value)
     return `$${params.length}`
   }
+
+  const activityRef = add(req.viewer ? req.viewer.activityHash : null)
+  const authorRef = add(req.viewer ? req.viewer.authorHash : null)
 
   const where = [`p.status = 'published'`]
 
@@ -328,7 +348,7 @@ router.get('/', async (req, res) => {
   const limitRef = add(query.limit + 1)
 
   const result = await pool.query(
-    `${FEED_SELECT}
+    `${feedSelect(activityRef, authorRef)}
      WHERE ${where.join(' AND ')}
      ORDER BY ${orderBy}
      LIMIT ${limitRef}`,
@@ -346,14 +366,58 @@ router.get('/', async (req, res) => {
 })
 
 // ---------------------------------------------------------------
-// GET /api/posts/:id  (public, published posts only)
-// H12 note: when you add GET /api/posts/mine, register it ABOVE this route.
+// GET /api/posts/mine  (the caller's own posts, for the My posts page)
+// Registered ABOVE GET /:id, otherwise Express would read "mine" as an id.
+// secondsLeft is worked out by the database clock, so the countdown never depends on the browser clock.
 // ---------------------------------------------------------------
-router.get('/:id', async (req, res) => {
+router.get('/mine', guards, async (req, res) => {
+  const result = await pool.query(
+    `SELECT p.id, p.category, p.target, p.rating, p.content, p.status, p.sentiment_label,
+            p.floor, p.room, p.building_id, b.name AS building_name, p.created_at,
+            GREATEST(0, CEIL(EXTRACT(EPOCH FROM (p.editable_until - NOW()))))::int AS seconds_left,
+            u.upvotes
+     FROM posts p
+     LEFT JOIN buildings b ON b.id = p.building_id
+     LEFT JOIN LATERAL (
+       SELECT COUNT(*)::int AS upvotes FROM post_votes v WHERE v.post_id = p.id
+     ) u ON TRUE
+     WHERE p.author_hash = $1 AND p.status <> 'deleted'
+     ORDER BY p.created_at DESC, p.id DESC
+     LIMIT 100`,
+    [req.authorHash]
+  )
+
+  const posts = result.rows.map((row) => ({
+    id: row.id,
+    category: row.category,
+    target: row.target,
+    rating: row.rating,
+    content: row.content,
+    status: row.status,
+    sentiment: row.sentiment_label,
+    upvotes: row.upvotes,
+    buildingId: row.building_id,
+    buildingName: row.building_name,
+    floor: row.floor,
+    room: row.room,
+    createdAt: row.created_at,
+    // Only live and held posts can still be changed
+    secondsLeft: row.status === 'published' || row.status === 'held' ? row.seconds_left : 0
+  }))
+
+  return res.json({ posts })
+})
+
+// ---------------------------------------------------------------
+// GET /api/posts/:id  (public, published posts only)
+// ---------------------------------------------------------------
+router.get('/:id', attachViewer, async (req, res) => {
   assertPostId(req.params.id)
 
-  const result = await pool.query(`${FEED_SELECT} WHERE p.id = $1 AND p.status = 'published'`, [
-    req.params.id
+  const result = await pool.query(`${feedSelect('$2', '$3')} WHERE p.id = $1 AND p.status = 'published'`, [
+    req.params.id,
+    req.viewer ? req.viewer.activityHash : null,
+    req.viewer ? req.viewer.authorHash : null
   ])
 
   if (result.rowCount === 0) {
@@ -361,6 +425,126 @@ router.get('/:id', async (req, res) => {
   }
 
   return res.json({ post: formatFeedPost(result.rows[0]) })
+})
+
+// ---------------------------------------------------------------
+// POST /api/posts/:id/upvote  (me too, FR12)
+// One me-too per person per post: the primary key (post_id, activity_hash) blocks a second one,
+// even from two requests at the same moment.
+// ---------------------------------------------------------------
+async function loadPublishedPost(postId) {
+  const result = await pool.query(`SELECT id, author_hash FROM posts WHERE id = $1 AND status = 'published'`, [
+    postId
+  ])
+
+  if (result.rowCount === 0) {
+    throw new AppError(404, 'NOT_FOUND', 'Post not found.')
+  }
+
+  return result.rows[0]
+}
+
+router.post('/:id/upvote', guards, async (req, res) => {
+  assertPostId(req.params.id)
+
+  const post = await loadPublishedPost(req.params.id)
+
+  if (post.author_hash === req.authorHash) {
+    throw new AppError(403, 'OWN_POST', 'You cannot support your own post.')
+  }
+
+  let inserted
+
+  try {
+    inserted = await pool.query(
+      `INSERT INTO post_votes (post_id, activity_hash)
+       VALUES ($1, $2)
+       ON CONFLICT DO NOTHING
+       RETURNING post_id`,
+      [post.id, req.activityHash]
+    )
+  } catch (error) {
+    // The post was deleted a moment ago
+    if (error.code === '23503') {
+      throw new AppError(404, 'NOT_FOUND', 'Post not found.')
+    }
+    throw error
+  }
+
+  const count = await pool.query('SELECT COUNT(*)::int AS upvotes FROM post_votes WHERE post_id = $1', [post.id])
+  const upvotes = count.rows[0].upvotes
+
+  if (inserted.rowCount === 0) {
+    throw new AppError(409, 'ALREADY_SUPPORTED', 'You already said me too on this post.', { upvotes })
+  }
+
+  return res.status(201).json({ message: 'Me too counted.', supported: true, upvotes })
+})
+
+// ---------------------------------------------------------------
+// POST /api/posts/:id/report  (FR13)
+// One report per person per post: unique (post_id, reporter_hash). The reporter is only ever stored
+// as the one-way author hash, and the moderator queue (H18) never shows it.
+// ---------------------------------------------------------------
+const REPORT_REASONS = {
+  spam: 'Spam or advertising',
+  hate: 'Hate speech or harassment',
+  personal_info: 'Shows personal information',
+  false_info: 'False or misleading',
+  off_topic: 'Not about campus',
+  other: 'Something else'
+}
+
+const reportSchema = z.object({
+  reason: z.enum(Object.keys(REPORT_REASONS)),
+  details: z.string().max(300).optional()
+})
+
+router.post('/:id/report', guards, async (req, res) => {
+  assertPostId(req.params.id)
+
+  const data = parseBody(reportSchema, req.body)
+
+  // Details can contain personal information too, so they are masked like any other text
+  const details = data.details ? maskPersonalDetails(data.details).text.trim() : ''
+
+  if (data.reason === 'other' && details.length < 5) {
+    throw new AppError(400, 'VALIDATION_ERROR', FIELD_MESSAGES.details, { field: 'details' })
+  }
+
+  const post = await loadPublishedPost(req.params.id)
+
+  if (post.author_hash === req.authorHash) {
+    throw new AppError(403, 'OWN_POST', 'You cannot report your own post.')
+  }
+
+  const reason = details ? `${REPORT_REASONS[data.reason]} - ${details}` : REPORT_REASONS[data.reason]
+
+  let inserted
+
+  try {
+    inserted = await pool.query(
+      `INSERT INTO post_reports (post_id, reporter_hash, reason)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (post_id, reporter_hash) DO NOTHING
+       RETURNING id`,
+      [post.id, req.authorHash, reason]
+    )
+  } catch (error) {
+    if (error.code === '23503') {
+      throw new AppError(404, 'NOT_FOUND', 'Post not found.')
+    }
+    throw error
+  }
+
+  if (inserted.rowCount === 0) {
+    throw new AppError(409, 'ALREADY_REPORTED', 'You already reported this post. A moderator will review it.')
+  }
+
+  return res.status(201).json({
+    message: 'Thanks for the report. A moderator will review this post.',
+    reported: true
+  })
 })
 
 // ---------------------------------------------------------------

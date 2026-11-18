@@ -2,17 +2,21 @@ import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { CircleAlert, Eraser, Lock, LoaderCircle, Pencil, RotateCcw, Search, SearchX, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { useToast } from '../components/Toast.jsx'
+import { api } from '../lib/api.js'
 import { gateStatus } from '../lib/gates.js'
 import { CATEGORIES, SENTIMENTS, SORT_OPTIONS } from '../lib/feed.js'
 import { useFeed } from '../lib/useFeed.js'
+import { usePostActions } from '../lib/usePostActions.js'
 import PostCard from '../components/PostCard.jsx'
 import SortMenu from '../components/SortMenu.jsx'
+import PostDrawer from '../components/PostDrawer.jsx'
+import ReportModal from '../components/ReportModal.jsx'
 import { FeedSkeleton } from '../components/Skeleton.jsx'
 
 const CATEGORY_VALUES = CATEGORIES.map((item) => item.value)
 const SENTIMENT_VALUES = SENTIMENTS.map((item) => item.value)
 const SORT_VALUES = SORT_OPTIONS.map((item) => item.value)
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const chipBase =
   'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-deep-teal'
@@ -44,8 +48,7 @@ function Chip({ active, onClick, icon: Icon, iconColor, children }) {
 export default function Feedback() {
   const location = useLocation()
   const navigate = useNavigate()
-  const toast = useToast()
-  const { user, requireAction } = useAuth()
+  const { user, loading: authLoading, requireAction } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
 
   // /feedback/top ("Most supported" in the menu) is the same page with the sort preset
@@ -57,10 +60,12 @@ export default function Feedback() {
   const categoryParam = searchParams.get('category')
   const sentimentParam = searchParams.get('sentiment')
   const sortParam = searchParams.get('sort')
+  const postParam = searchParams.get('post')
 
   const category = CATEGORY_VALUES.includes(categoryParam) ? categoryParam : ''
   const sentiment = SENTIMENT_VALUES.includes(sentimentParam) ? sentimentParam : ''
   const sort = SORT_VALUES.includes(sortParam) ? sortParam : defaultSort
+  const openId = postParam && UUID_PATTERN.test(postParam) ? postParam : ''
 
   const [searchText, setSearchText] = useState(q)
   const [syncedQ, setSyncedQ] = useState(q)
@@ -107,12 +112,59 @@ export default function Feedback() {
     return () => clearTimeout(timer)
   }, [searchText, q, setParams])
 
-  const { posts, status, error, hasMore, loadingMore, moreError, loadMore, reload } = useFeed({
+  // The feed waits for the session check, so it loads once with the right viewer
+  // (a signed-in student gets their own me-too and report marks).
+  const { posts, status, error, hasMore, loadingMore, moreError, loadMore, reload, patchPost } = useFeed({
     q,
     category,
     sentiment,
-    sort
+    sort,
+    viewer: user ? user.id : '',
+    enabled: !authLoading
   })
+
+  // Post detail drawer (?post=<id>). A post that is on screen is used directly. A shared link to a post
+  // that is not on screen is fetched on its own.
+  const listPost = openId ? posts.find((post) => post.id === openId) : null
+  const inList = Boolean(listPost)
+  const [detail, setDetail] = useState(null)
+
+  useEffect(() => {
+    if (!openId || inList || authLoading) return undefined
+
+    const controller = new AbortController()
+
+    api(`/posts/${openId}`, { silent: true, signal: controller.signal })
+      .then((data) => setDetail({ id: openId, post: data.post, error: '' }))
+      .catch((fetchError) => {
+        if (fetchError.name === 'AbortError') return
+        setDetail({ id: openId, post: null, error: fetchError.message })
+      })
+
+    return () => controller.abort()
+  }, [openId, inList, authLoading, user])
+
+  const fetched = detail && detail.id === openId ? detail : null
+  const drawerPost = listPost || (fetched ? fetched.post : null)
+  const drawerError = fetched ? fetched.error : ''
+
+  // One place that updates a post everywhere it is shown (card and drawer)
+  const patchAny = useCallback(
+    (id, changes) => {
+      patchPost(id, changes)
+      setDetail((current) =>
+        current && current.post && current.post.id === id
+          ? { ...current, post: { ...current.post, ...changes } }
+          : current
+      )
+    },
+    [patchPost]
+  )
+
+  const { meToo, report, reportTarget, closeReport, markReported } = usePostActions(patchAny)
+
+  const openPost = (post) => setParams({ post: post.id })
+  const closePost = () => setParams({ post: '' }, true)
 
   const hasFilters = Boolean(q || category || sentiment)
   const refreshing = status === 'refreshing'
@@ -125,12 +177,8 @@ export default function Feedback() {
 
   const postLocked = gateStatus(user, 'post_feedback') !== 'ok'
 
-  // After a gate login the pending action replays, so the person lands on the post form (built in H11)
+  // After a gate login the pending action replays, so the person lands on the post form
   const handlePost = () => requireAction('post_feedback', () => navigate('/feedback/new'))
-
-  // H12 replaces these two with the real me-too and report actions
-  const handleMeToo = () => requireAction('me_too', () => toast('Me too will be counted here in H12 (demo).', 'success'))
-  const handleReport = () => requireAction('report_post', () => toast('Report will open here in H12 (demo).', 'success'))
 
   const summary =
     status === 'loading'
@@ -313,7 +361,14 @@ export default function Feedback() {
               className={`flex flex-col gap-4 transition-opacity duration-200 ${refreshing ? 'opacity-50' : 'opacity-100'}`}
             >
               {posts.map((post, index) => (
-                <PostCard key={post.id} post={post} index={index} onMeToo={handleMeToo} onReport={handleReport} />
+                <PostCard
+                  key={post.id}
+                  post={post}
+                  index={index}
+                  onMeToo={meToo}
+                  onReport={report}
+                  onOpen={openPost}
+                />
               ))}
             </div>
           )}
@@ -343,6 +398,19 @@ export default function Feedback() {
           )}
         </section>
       </div>
+
+      {openId && (
+        <PostDrawer
+          post={drawerPost}
+          loading={!drawerPost && !drawerError}
+          error={drawerError}
+          onClose={closePost}
+          onMeToo={meToo}
+          onReport={report}
+        />
+      )}
+
+      {reportTarget && <ReportModal post={reportTarget} onClose={closeReport} onReported={markReported} />}
     </main>
   )
 }

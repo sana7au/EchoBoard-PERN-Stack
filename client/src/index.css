@@ -367,3 +367,20 @@ body {
     transform: none;
   }
 }
+
+/* Me too: a small pop when the thumb is pressed (H12) */
+@keyframes feed-pop {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.5) rotate(-12deg); }
+  100% { transform: scale(1); }
+}
+
+.feed-pop {
+  animation: feed-pop 350ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feed-pop {
+    animation: none;
+  }
+}
