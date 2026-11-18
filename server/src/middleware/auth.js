@@ -48,9 +48,10 @@ export async function requireAuth(req, res, next) {
   }
 }
 
-// For public routes that can show a little extra to a signed-in person (their own me-toos and posts).
+// For public routes that can show a little extra to a signed-in person (their own me-toos, posts and votes).
 // A missing, expired or invalid token is simply treated as a visitor. It never produces an error.
-// Only one-way hashes are kept on req.viewer, never the user id.
+// req.viewer stays on the server: the hashes are used to look up the person's own marks, and userId is only
+// used to work out the per-poll voter hash. None of it is ever sent to the client.
 export function attachViewer(req, res, next) {
   const header = req.headers.authorization || ''
   const [scheme, token] = header.split(' ')
@@ -60,6 +61,7 @@ export function attachViewer(req, res, next) {
       const payload = jwt.verify(token, config.jwt.secret, { algorithms: ['HS256'] })
 
       req.viewer = {
+        userId: payload.sub,
         authorHash: authorHash(payload.sub),
         activityHash: activityHash(payload.sub)
       }

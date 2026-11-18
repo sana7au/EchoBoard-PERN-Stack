@@ -2,13 +2,18 @@ import { Router } from 'express'
 import { z } from 'zod'
 import pool from '../db/pool.js'
 import { AppError } from '../middleware/errors.js'
-import { requireAuth, requireStaff } from '../middleware/auth.js'
+import { attachViewer, checkNotBanned, requireAuth, requireStaff, requireStudent } from '../middleware/auth.js'
+import { voterHash } from '../utils/hmac.js'
 import { cleanText } from '../utils/mask.js'
 
 const router = Router()
 
 // Creating a poll needs a signed-in moderator or admin. Students and guests are refused (FR23).
 const staffOnly = [requireAuth, requireStaff]
+
+// Voting needs a student, moderator or admin account that is not banned (FR24).
+// Guests only look. checkNotBanned also refuses a banned pseudonym.
+const voterGuards = [requireAuth, requireStudent, checkNotBanned]
 
 // ---------------------------------------------------------------
 // Rules
@@ -51,7 +56,12 @@ const listSchema = z.object({
   offset: z.coerce.number().int().min(0).max(100000).default(0)
 })
 
+const voteSchema = z.object({
+  optionIds: z.array(z.string().regex(UUID_PATTERN)).min(1).max(MAX_OPTIONS)
+})
+
 const FIELD_MESSAGES = {
+  optionIds: 'Choose at least one option of this poll.',
   question: 'The question must be 5 to 200 characters.',
   pollType: 'Poll type must be single or multiple.',
   options: 'A poll needs 2 to 6 options, each 1 to 100 characters.',
@@ -102,6 +112,10 @@ function parseCreateBody(body) {
   return validate(createSchema, raw)
 }
 
+function parseVoteBody(body) {
+  return validate(voteSchema, { ...(body && typeof body === 'object' ? body : {}) })
+}
+
 function assertPollId(id) {
   if (!UUID_PATTERN.test(id)) {
     throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
@@ -113,11 +127,13 @@ function assertPollId(id) {
 // The status is worked out from the dates every time, so it is right even in the minute before the
 // cron job runs. Staff ids (created_by) are never sent to the client.
 // ---------------------------------------------------------------
+const EFFECTIVE_STATUS = `CASE WHEN p.status = 'closed' OR p.closes_at <= NOW() THEN 'closed'
+              WHEN p.opens_at > NOW() THEN 'upcoming'
+              ELSE 'open' END`
+
 const POLL_SELECT = `
   SELECT p.id, p.question, p.poll_type, p.target_type, p.target_id, p.show_live, p.opens_at, p.closes_at,
-         CASE WHEN p.status = 'closed' OR p.closes_at <= NOW() THEN 'closed'
-              WHEN p.opens_at > NOW() THEN 'upcoming'
-              ELSE 'open' END AS effective_status,
+         ${EFFECTIVE_STATUS} AS effective_status,
          CASE p.target_type
            WHEN 'department' THEN COALESCE(d.name, 'Removed department')
            WHEN 'facility' THEN COALESCE(b.name, 'Removed building')
@@ -133,7 +149,7 @@ const POLL_SELECT = `
     SELECT COUNT(*)::int AS vote_count FROM poll_votes pv WHERE pv.poll_id = p.id
   ) v ON TRUE`
 
-function formatPoll(row, options) {
+function formatPoll(row, options, hasVoted = false) {
   const closed = row.effective_status === 'closed'
 
   const poll = {
@@ -146,6 +162,8 @@ function formatPoll(row, options) {
     opensAt: row.opens_at,
     closesAt: row.closes_at,
     optionCount: row.option_count,
+    // True only for the signed-in person's own vote (worked out from their per-poll voter hash)
+    hasVoted,
     // A poll that hides its results gives away no numbers (not even the voter count) until it closes
     voteCount: row.show_live || closed ? row.vote_count : null
   }
@@ -157,7 +175,28 @@ function formatPoll(row, options) {
   return poll
 }
 
-async function loadPoll(db, pollId) {
+// Which of these polls has the signed-in person voted in? The per-poll voter hash is worked out here,
+// so the database is only asked about hashes, never about a user.
+async function findVotedPolls(db, pollIds, viewer) {
+  if (!viewer || pollIds.length === 0) {
+    return new Set()
+  }
+
+  const hashes = pollIds.map((pollId) => voterHash(pollId, viewer.userId))
+
+  const result = await db.query(
+    `SELECT pv.poll_id
+     FROM poll_votes pv
+     WHERE (pv.poll_id, pv.voter_hash) IN (
+       SELECT t.poll_id, t.voter_hash FROM unnest($1::uuid[], $2::text[]) AS t(poll_id, voter_hash)
+     )`,
+    [pollIds, hashes]
+  )
+
+  return new Set(result.rows.map((row) => row.poll_id))
+}
+
+async function loadPoll(db, pollId, viewer = null) {
   const result = await db.query(`${POLL_SELECT} WHERE p.id = $1`, [pollId])
 
   if (result.rowCount === 0) {
@@ -169,7 +208,23 @@ async function loadPoll(db, pollId) {
     [pollId]
   )
 
-  return formatPoll(result.rows[0], options.rows)
+  const voted = await findVotedPolls(db, [pollId], viewer)
+  const poll = formatPoll(result.rows[0], options.rows, voted.has(pollId))
+
+  // The person's own choice, so the vote panel can show what they picked. Nobody else can see it.
+  if (poll.hasVoted) {
+    const mine = await db.query(
+      `SELECT vo.option_id
+       FROM poll_votes pv
+       JOIN poll_vote_options vo ON vo.vote_id = pv.id
+       WHERE pv.poll_id = $1 AND pv.voter_hash = $2`,
+      [pollId, voterHash(pollId, viewer.userId)]
+    )
+
+    poll.myOptionIds = mine.rows.map((row) => row.option_id)
+  }
+
+  return poll
 }
 
 // ---------------------------------------------------------------
@@ -182,7 +237,7 @@ const ORDER_BY = {
   closed: 'closes_at DESC, id DESC'
 }
 
-router.get('/', async (req, res) => {
+router.get('/', attachViewer, async (req, res) => {
   const query = validate(listSchema, { ...req.query })
 
   const result = await pool.query(
@@ -196,9 +251,14 @@ router.get('/', async (req, res) => {
   )
 
   const total = result.rows.length > 0 ? result.rows[0].total : 0
+  const voted = await findVotedPolls(
+    pool,
+    result.rows.map((row) => row.id),
+    req.viewer
+  )
 
   return res.json({
-    polls: result.rows.map((row) => formatPoll(row)),
+    polls: result.rows.map((row) => formatPoll(row, undefined, voted.has(row.id))),
     total,
     hasMore: query.offset + result.rows.length < total,
     serverTime: new Date().toISOString()
@@ -220,12 +280,12 @@ router.get('/targets', staffOnly, async (req, res) => {
 })
 
 // ---------------------------------------------------------------
-// GET /api/polls/:id   (public). The poll and its options. Results come in H14 and H15.
+// GET /api/polls/:id   (public). The poll and its options. The numbers come from the results route.
 // ---------------------------------------------------------------
-router.get('/:id', async (req, res) => {
+router.get('/:id', attachViewer, async (req, res) => {
   assertPollId(req.params.id)
 
-  const poll = await loadPoll(pool, req.params.id)
+  const poll = await loadPoll(pool, req.params.id, req.viewer)
 
   return res.json({ poll, serverTime: new Date().toISOString() })
 })
@@ -359,6 +419,184 @@ router.post('/', staffOnly, async (req, res) => {
   const poll = await loadPoll(pool, pollId)
 
   return res.status(201).json({ message: 'Poll created.', poll })
+})
+
+// ---------------------------------------------------------------
+// Results
+// A poll that hides its results gives away nothing while it is open: no counts, no percentages and not even
+// the number of voters. The numbers are simply not in the answer, so they cannot be read from the API.
+// ---------------------------------------------------------------
+async function loadResults(db, pollId) {
+  const poll = await db.query(
+    `SELECT p.id, p.poll_type, p.show_live, p.closes_at, ${EFFECTIVE_STATUS} AS effective_status
+     FROM polls p
+     WHERE p.id = $1`,
+    [pollId]
+  )
+
+  if (poll.rowCount === 0) {
+    throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
+  }
+
+  const row = poll.rows[0]
+  const closed = row.effective_status === 'closed'
+
+  const base = {
+    pollId: row.id,
+    type: row.poll_type,
+    status: row.effective_status,
+    closesAt: row.closes_at,
+    serverTime: new Date().toISOString()
+  }
+
+  if (!row.show_live && !closed) {
+    return { ...base, visible: false, message: 'The results are hidden until this poll closes.' }
+  }
+
+  // One statement, so the options and the voter total always come from the same moment
+  const tally = await db.query(
+    `SELECT o.id, o.option_text, o.position,
+            COUNT(vo.vote_id)::int AS votes,
+            (SELECT COUNT(*)::int FROM poll_votes pv WHERE pv.poll_id = o.poll_id) AS total_votes
+     FROM poll_options o
+     LEFT JOIN poll_vote_options vo ON vo.option_id = o.id
+     WHERE o.poll_id = $1
+     GROUP BY o.id
+     ORDER BY o.position ASC`,
+    [pollId]
+  )
+
+  const totalVotes = tally.rows.length > 0 ? tally.rows[0].total_votes : 0
+
+  return {
+    ...base,
+    visible: true,
+    totalVotes,
+    // percent = share of the people who voted (a multiple choice poll can add up to more than 100)
+    options: tally.rows.map((option) => ({
+      id: option.id,
+      text: option.option_text,
+      position: option.position,
+      votes: option.votes,
+      percent: totalVotes > 0 ? Math.round((option.votes / totalVotes) * 1000) / 10 : 0
+    }))
+  }
+}
+
+// ---------------------------------------------------------------
+// GET /api/polls/:id/results   (public)
+// ---------------------------------------------------------------
+router.get('/:id/results', async (req, res) => {
+  assertPollId(req.params.id)
+
+  const results = await loadResults(pool, req.params.id)
+
+  return res.json({ results })
+})
+
+// ---------------------------------------------------------------
+// POST /api/polls/:id/vote   (FR24)
+// Body: { optionIds: ["<option id>", ...] }  one id for a single choice poll, one or more for multiple choice.
+//
+// One vote per person per poll, and nobody can link a vote to a person:
+//   - voter_hash is an HMAC of the poll id and the user id, so it is different in every poll
+//   - the vote and its chosen options are written in ONE transaction (both are saved or neither is)
+//   - the unique constraint (poll_id, voter_hash) blocks a second vote, even from two requests at the same
+//     moment: the second one waits for the first, finds the vote already there and is told so
+// ---------------------------------------------------------------
+router.post('/:id/vote', voterGuards, async (req, res) => {
+  assertPollId(req.params.id)
+
+  const data = parseVoteBody(req.body)
+
+  if (new Set(data.optionIds).size !== data.optionIds.length) {
+    throw fail('optionIds', 'Each option can only be chosen once.')
+  }
+
+  const client = await pool.connect()
+  let pollId
+
+  try {
+    await client.query('BEGIN')
+
+    const poll = await client.query(
+      `SELECT p.id, p.poll_type, ${EFFECTIVE_STATUS} AS effective_status
+       FROM polls p
+       WHERE p.id = $1`,
+      [req.params.id]
+    )
+
+    if (poll.rowCount === 0) {
+      throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
+    }
+
+    const row = poll.rows[0]
+    pollId = row.id
+
+    if (row.effective_status === 'upcoming') {
+      throw new AppError(409, 'POLL_NOT_STARTED', 'This poll has not started yet.')
+    }
+
+    if (row.effective_status === 'closed') {
+      throw new AppError(409, 'POLL_CLOSED', 'This poll is closed, so votes are no longer counted.')
+    }
+
+    if (row.poll_type === 'single' && data.optionIds.length !== 1) {
+      throw fail('optionIds', 'This poll allows one choice. Pick exactly one option.')
+    }
+
+    // Every chosen option must belong to THIS poll
+    const valid = await client.query(
+      `SELECT id FROM poll_options WHERE poll_id = $1 AND id = ANY($2::uuid[])`,
+      [pollId, data.optionIds]
+    )
+
+    if (valid.rowCount !== data.optionIds.length) {
+      throw fail('optionIds', 'One of the chosen options does not belong to this poll.')
+    }
+
+    // The vote itself. ON CONFLICT DO NOTHING means a second vote from the same person adds no row.
+    const inserted = await client.query(
+      `INSERT INTO poll_votes (poll_id, voter_hash, voter_department_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (poll_id, voter_hash) DO NOTHING
+       RETURNING id`,
+      [pollId, voterHash(pollId, req.user.id), req.user.department_id]
+    )
+
+    if (inserted.rowCount === 0) {
+      throw new AppError(
+        409,
+        'ALREADY_VOTED',
+        'You have already voted in this poll. Each person can vote only once.',
+        { hasVoted: true }
+      )
+    }
+
+    // The chosen option(s), in the same transaction as the vote
+    await client.query(
+      `INSERT INTO poll_vote_options (vote_id, option_id)
+       SELECT $1, unnest($2::uuid[])`,
+      [inserted.rows[0].id, data.optionIds]
+    )
+
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+
+  // H15 will push the new tally to everyone watching this poll here (Socket.io).
+  // The answer already includes the results when they are visible, so the page can update at once.
+  const results = await loadResults(pool, pollId)
+
+  return res.status(201).json({
+    message: 'Your vote was counted.',
+    voted: true,
+    results: results.visible ? results : null
+  })
 })
 
 export default router
