@@ -152,3 +152,67 @@ CREATE INDEX IF NOT EXISTS idx_posts_pub_category ON posts (category, created_at
 CREATE INDEX IF NOT EXISTS idx_posts_pub_sentiment ON posts (sentiment_label, created_at DESC, id DESC) WHERE status = 'published';
 CREATE INDEX IF NOT EXISTS idx_posts_pub_building ON posts (building_id, created_at DESC, id DESC) WHERE status = 'published';
 CREATE INDEX IF NOT EXISTS idx_posts_target_trgm ON posts USING gin (target gin_trgm_ops);
+
+-- ---------------------------------------------------------------
+-- Group D: Polls (H13)
+-- polls: opens_at lets a poll start later (the Upcoming tab). status is kept in step by the cron job,
+--        and the API also works it out from the dates, so a poll never looks open after its closing time.
+-- target_type / target_id: campus (no id), department (departments.id), facility (buildings.id),
+--        course (a course code such as CS-332).
+-- created_by: set to NULL if the staff account is deleted, so the poll stays.
+-- ---------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS polls (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  question     VARCHAR(200) NOT NULL,
+  poll_type    VARCHAR(10)  NOT NULL DEFAULT 'single',
+  target_type  VARCHAR(12)  NOT NULL DEFAULT 'campus',
+  target_id    TEXT,
+  show_live    BOOLEAN      NOT NULL DEFAULT TRUE,
+  status       VARCHAR(10)  NOT NULL DEFAULT 'open',
+  opens_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  closes_at    TIMESTAMPTZ  NOT NULL,
+  created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  CONSTRAINT polls_question_length_check CHECK (CHAR_LENGTH(question) >= 5),
+  CONSTRAINT polls_type_check CHECK (poll_type IN ('single', 'multiple')),
+  CONSTRAINT polls_target_type_check CHECK (target_type IN ('campus', 'department', 'course', 'facility')),
+  CONSTRAINT polls_target_id_check CHECK (
+    (target_type = 'campus' AND target_id IS NULL) OR (target_type <> 'campus' AND target_id IS NOT NULL)
+  ),
+  CONSTRAINT polls_status_check CHECK (status IN ('upcoming', 'open', 'closed')),
+  CONSTRAINT polls_window_check CHECK (closes_at > opens_at)
+);
+
+-- poll_options: 2 to 6 per poll. The API checks the minimum of 2, the table stops a 7th option.
+CREATE TABLE IF NOT EXISTS poll_options (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  poll_id      UUID         NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+  option_text  VARCHAR(100) NOT NULL,
+  position     SMALLINT     NOT NULL,
+  CONSTRAINT poll_options_position_check CHECK (position BETWEEN 0 AND 5),
+  CONSTRAINT poll_options_position_unique UNIQUE (poll_id, position)
+);
+
+-- poll_votes: one vote per person per poll. voter_hash is different for every poll (H14).
+-- The unique constraint also blocks a second vote from two requests at the same moment.
+CREATE TABLE IF NOT EXISTS poll_votes (
+  id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  poll_id              UUID        NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+  voter_hash           TEXT        NOT NULL,
+  voter_department_id  UUID REFERENCES departments(id) ON DELETE SET NULL,
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT poll_votes_one_per_person UNIQUE (poll_id, voter_hash)
+);
+
+-- poll_vote_options: the option(s) a vote chose (several for a multiple choice poll)
+CREATE TABLE IF NOT EXISTS poll_vote_options (
+  vote_id    UUID NOT NULL REFERENCES poll_votes(id) ON DELETE CASCADE,
+  option_id  UUID NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
+  PRIMARY KEY (vote_id, option_id)
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_polls_status_closes ON polls (status, closes_at);
+CREATE INDEX IF NOT EXISTS idx_polls_closes ON polls (closes_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_poll_options_text_unique ON poll_options (poll_id, LOWER(option_text));
+CREATE INDEX IF NOT EXISTS idx_poll_vote_options_option ON poll_vote_options (option_id);
