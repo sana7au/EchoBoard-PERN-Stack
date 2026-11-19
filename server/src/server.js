@@ -1,10 +1,13 @@
 import http from 'node:http'
 import app from './app.js'
 import config from './config/env.js'
+import { attachPollSocket } from './realtime/pollSocket.js'
 import { startPollCloser } from './jobs/pollCloser.js'
 
-// An explicit HTTP server so Socket.io can attach to it in H15
 const server = http.createServer(app)
+
+// Socket.io shares this HTTP server (live poll results)
+attachPollSocket(server)
 
 server.listen(config.port, () => {
   console.log(`EchoBoard server running on port ${config.port}`)

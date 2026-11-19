@@ -1,10 +1,12 @@
 import cron from 'node-cron'
 import pool from '../db/pool.js'
+import { publishPollUpdate } from '../realtime/pollSocket.js'
 
 // Moves polls through their life: upcoming -> open -> closed.
 // The API also works the status out from the dates, so a poll never looks open after its closing time.
-// This job writes the result into the table, so later steps (live results in H15, department split in H17)
-// and the Completed tab can rely on the stored status.
+// This job writes the result into the table, so the Completed tab can rely on the stored status.
+// It also tells everyone watching a poll (Socket.io) when it opens or closes. That is the moment a poll that
+// hid its results shows them.
 export async function updatePollStatuses() {
   // A poll whose start time has come (and has not ended yet) opens
   const opened = await pool.query(
@@ -22,7 +24,12 @@ export async function updatePollStatuses() {
      RETURNING id`
   )
 
-  return { opened: opened.rowCount, closed: closed.rowCount, closedIds: closed.rows.map((row) => row.id) }
+  return {
+    opened: opened.rowCount,
+    closed: closed.rowCount,
+    openedIds: opened.rows.map((row) => row.id),
+    closedIds: closed.rows.map((row) => row.id)
+  }
 }
 
 async function runOnce() {
@@ -31,6 +38,10 @@ async function runOnce() {
 
     if (result.opened > 0 || result.closed > 0) {
       console.log(`Polls updated: ${result.opened} opened, ${result.closed} closed`)
+
+      for (const pollId of [...result.openedIds, ...result.closedIds]) {
+        publishPollUpdate(pollId)
+      }
     }
   } catch (error) {
     // A database hiccup must never crash the server. The next run tries again.
