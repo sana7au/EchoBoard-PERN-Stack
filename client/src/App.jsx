@@ -4,14 +4,23 @@ import Home from './pages/Home.jsx'
 import Feedback from './pages/Feedback.jsx'
 import PostFeedback from './pages/PostFeedback.jsx'
 import MyPosts from './pages/MyPosts.jsx'
-import PollLiveTest from './pages/PollLiveTest.jsx'
+import Polls from './pages/Polls.jsx'
+import PollDetail from './pages/PollDetail.jsx'
 import AppLayout from './components/AppLayout.jsx'
 import AuthGateModal from './components/AuthGateModal.jsx'
 import PlaceholderPage from './components/PlaceholderPage.jsx'
 import { ALL_PAGES } from './lib/menu.js'
 
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
-const REAL_PAGES = new Set(['/feedback', '/feedback/top', '/feedback/new', '/feedback/mine'])
+const REAL_PAGES = new Set([
+  '/feedback',
+  '/feedback/top',
+  '/feedback/new',
+  '/feedback/mine',
+  '/polls',
+  '/polls/upcoming',
+  '/polls/completed'
+])
 
 export default function App() {
   return (
@@ -25,7 +34,10 @@ export default function App() {
           <Route path="/feedback/top" element={<Feedback />} />
           <Route path="/feedback/new" element={<PostFeedback />} />
           <Route path="/feedback/mine" element={<MyPosts />} />
-          <Route path="/polls/live-test" element={<PollLiveTest />} />
+          <Route path="/polls" element={<Polls />} />
+          <Route path="/polls/upcoming" element={<Polls />} />
+          <Route path="/polls/completed" element={<Polls />} />
+          <Route path="/polls/:id" element={<PollDetail />} />
           {ALL_PAGES.filter((page) => !REAL_PAGES.has(page.path)).map((page) => (
             <Route
               key={page.path}

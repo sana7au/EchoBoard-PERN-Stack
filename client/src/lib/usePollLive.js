@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api } from './api.js'
 import { isConnected, onConnectionChange, subscribeToPoll } from './socket.js'
 
@@ -8,10 +8,11 @@ const FALLBACK_INTERVAL_MS = 5000
 
 /**
  * Live results of one poll.
- * Returns { results, error, connected }.
+ * Returns { results, error, connected, refresh }.
  *   results    the same shape as GET /api/polls/:id/results ({ visible, totalVotes, options, ... }),
  *              or null until the first answer arrives
  *   connected  false while the live connection is down (the 5 second refresh runs in that time)
+ *   refresh    fetches the results right now (used when a poll opens or closes while the page is open)
  */
 export function usePollLive(pollId, { enabled = true } = {}) {
   const [state, setState] = useState({ pollId: null, results: null, error: '' })
@@ -30,6 +31,16 @@ export function usePollLive(pollId, { enabled = true } = {}) {
       onError: (error) => setState({ pollId, results: null, error: error.message })
     })
   }, [pollId, active])
+
+  const refresh = useCallback(() => {
+    if (!pollId) return
+
+    api(`/polls/${pollId}/results`, { silent: true })
+      .then((data) => setState({ pollId, results: data.results, error: '' }))
+      .catch(() => {
+        // the live updates or the next refresh will catch up
+      })
+  }, [pollId])
 
   // The fallback: only while the connection is down
   useEffect(() => {
@@ -54,5 +65,5 @@ export function usePollLive(pollId, { enabled = true } = {}) {
   // Results of an earlier poll are never shown for a new one
   const current = state.pollId === pollId ? state : { results: null, error: '' }
 
-  return { results: current.results, error: current.error, connected }
+  return { results: current.results, error: current.error, connected, refresh }
 }
