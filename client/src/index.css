@@ -420,3 +420,74 @@ body {
     opacity: 0;
   }
 }
+
+
+
+/* Campus map (H20) */
+.leaflet-container.eb-map {
+  /* Leaflet's panes use z-index up to 700. A stacking context keeps them below the navbar and the dialogs. */
+  isolation: isolate;
+  font-family: var(--font-body);
+  background: #e6f6f4;
+}
+
+@keyframes eb-pin-drop {
+  from { opacity: 0; transform: translateY(-14px) scale(0.8); }
+  to { opacity: 1; transform: none; }
+}
+
+.eb-pin-wrap,
+.eb-cluster {
+  background: transparent;
+  border: 0;
+}
+
+.eb-pin {
+  display: flex;
+  width: 36px;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 3px solid #ffffff;
+  background: #0f766e;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(19, 78, 74, 0.45);
+  animation: eb-pin-drop 400ms cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
+}
+
+.eb-cluster-bubble {
+  display: flex;
+  width: 44px;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 3px solid #0f766e;
+  background: #f6e9c9;
+  color: #134e4a;
+  font-size: 15px;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(19, 78, 74, 0.35);
+}
+
+.eb-popup {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #1f2d2b;
+}
+
+.eb-popup strong {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 14px;
+  color: #134e4a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eb-pin {
+    animation: none;
+  }
+}

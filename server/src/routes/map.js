@@ -13,6 +13,9 @@ const NEGATIVE_AT = -0.2
 const SNIPPET_LENGTH = 140
 const RECENT_LIMIT = 5
 
+// The map never receives more than this many pins in one request (plan: capped at 500)
+const PIN_LIMIT = 500
+
 // A building with its department and the numbers of its PUBLISHED posts (held, rejected and deleted never count).
 // The lateral subquery uses the partial index on posts (building_id, created_at, id) WHERE status = 'published'.
 // No author column is read anywhere in this file.
@@ -67,12 +70,67 @@ function formatBuilding(row) {
 // GET /api/buildings   (public)
 // Every building with its coordinates, department and feedback numbers, A to Z.
 // The post form only needs id and name, and those are still in every row.
-// H20 adds the visible-bounds request for the map (GET /api/map/pins).
 // ---------------------------------------------------------------
 router.get('/buildings', async (req, res) => {
   const result = await pool.query(`${BUILDING_SELECT} ORDER BY b.name ASC`)
 
   return res.json({ buildings: result.rows.map(formatBuilding) })
+})
+
+// ---------------------------------------------------------------
+// GET /api/map/pins?south=..&west=..&north=..&east=..   (public, H20)
+// Only the buildings inside the visible area of the map, at most PIN_LIMIT of them.
+// The answer has the same shape as the building list rows, so the map and the list agree.
+//   truncated: true when more buildings were inside the area than the cap allows (the map says "zoom in")
+// H22 adds the filters (category, status, date range, sentiment) to this same request.
+// ---------------------------------------------------------------
+const BOUND_RULES = {
+  south: { min: -90, max: 90 },
+  north: { min: -90, max: 90 },
+  west: { min: -180, max: 180 },
+  east: { min: -180, max: 180 }
+}
+
+function readBound(query, field) {
+  const { min, max } = BOUND_RULES[field]
+  const text = typeof query[field] === 'string' ? query[field].trim() : ''
+  const number = Number(text)
+
+  // An empty text would turn into 0, so it is checked first
+  if (text === '' || !Number.isFinite(number) || number < min || number > max) {
+    throw new AppError(400, 'VALIDATION_ERROR', `${field} must be a number from ${min} to ${max}.`, { field })
+  }
+
+  return number
+}
+
+router.get('/map/pins', async (req, res) => {
+  const south = readBound(req.query, 'south')
+  const west = readBound(req.query, 'west')
+  const north = readBound(req.query, 'north')
+  const east = readBound(req.query, 'east')
+
+  if (south > north) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'south must not be larger than north.', { field: 'south' })
+  }
+
+  if (west > east) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'west must not be larger than east.', { field: 'west' })
+  }
+
+  // One extra row tells us whether the cap cut something off
+  const result = await pool.query(
+    `${BUILDING_SELECT}
+     WHERE b.latitude BETWEEN $1 AND $2 AND b.longitude BETWEEN $3 AND $4
+     ORDER BY b.name ASC
+     LIMIT $5`,
+    [south, north, west, east, PIN_LIMIT + 1]
+  )
+
+  const truncated = result.rows.length > PIN_LIMIT
+  const rows = truncated ? result.rows.slice(0, PIN_LIMIT) : result.rows
+
+  return res.json({ pins: rows.map(formatBuilding), truncated, limit: PIN_LIMIT })
 })
 
 // ---------------------------------------------------------------

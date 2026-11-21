@@ -7,6 +7,7 @@ import MyPosts from './pages/MyPosts.jsx'
 import Polls from './pages/Polls.jsx'
 import PollDetail from './pages/PollDetail.jsx'
 import CreatePoll from './pages/CreatePoll.jsx'
+import CampusMap from './pages/CampusMap.jsx'
 import BuildingList from './pages/BuildingList.jsx'
 import Moderation from './pages/staff/Moderation.jsx'
 import AppLayout from './components/AppLayout.jsx'
@@ -25,6 +26,7 @@ const REAL_PAGES = new Set([
   '/polls/upcoming',
   '/polls/completed',
   '/polls/new',
+  '/map',
   '/map/buildings',
   '/staff/moderation'
 ])
@@ -61,6 +63,7 @@ export default function App() {
           <Route path="/polls/completed" element={<Polls />} />
           <Route path="/polls/new" element={<CreatePoll />} />
           <Route path="/polls/:id" element={<PollDetail />} />
+          <Route path="/map" element={<CampusMap />} />
           <Route path="/map/buildings" element={<BuildingList />} />
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 

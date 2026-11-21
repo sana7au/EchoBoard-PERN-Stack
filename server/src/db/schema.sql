@@ -240,3 +240,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs (entity_type, created_
 
 -- Open reports only, so the Reported tab stays fast
 CREATE INDEX IF NOT EXISTS idx_post_reports_open ON post_reports (post_id) WHERE status = 'open';
+
+
+-- Map (H20): the visible-bounds request filters buildings by a latitude and longitude box
+CREATE INDEX IF NOT EXISTS idx_buildings_location ON buildings (latitude, longitude);
