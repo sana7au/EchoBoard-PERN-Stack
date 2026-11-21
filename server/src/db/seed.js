@@ -3,6 +3,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import pool from './pool.js'
 import config from '../config/env.js'
+import { campusBuildings } from './campusBuildings.js'
 
 // ---------------------------------------------------------------
 // Seed data (edit names freely, keep the codes unique)
@@ -14,19 +15,6 @@ const departments = [
   { code: 'AVN', name: 'Avionics Engineering' },
   { code: 'ME', name: 'Mechanical Engineering' },
   { code: 'MGT', name: 'Management Sciences' }
-]
-
-// Placeholder coordinates near Kamra. Replaced with real OpenStreetMap values in H19.
-const buildings = [
-  { code: 'ADMIN', name: 'Admin Block', latitude: 33.86900, longitude: 72.40100, department: null },
-  { code: 'LIB', name: 'Central Library', latitude: 33.86950, longitude: 72.40180, department: null },
-  { code: 'CAFE', name: 'Cafeteria', latitude: 33.86870, longitude: 72.40210, department: null },
-  { code: 'CSB', name: 'Computer Science Block', latitude: 33.87010, longitude: 72.40090, department: 'CS' },
-  { code: 'EEB', name: 'Electrical Engineering Block', latitude: 33.87050, longitude: 72.40170, department: 'EE' },
-  { code: 'AEROB', name: 'Aerospace Engineering Block', latitude: 33.87090, longitude: 72.40250, department: 'AERO' },
-  { code: 'MGTB', name: 'Management Sciences Block', latitude: 33.86820, longitude: 72.40040, department: 'MGT' },
-  { code: 'AUD', name: 'Auditorium', latitude: 33.86840, longitude: 72.40140, department: null },
-  { code: 'SPORT', name: 'Sports Complex', latitude: 33.86760, longitude: 72.40260, department: null }
 ]
 
 // One demo account per role. Password comes from DEMO_PASSWORD or defaults to Demo@1234
@@ -53,9 +41,14 @@ export async function runSeed(db) {
     departmentIds[result.rows[0].code] = result.rows[0].id
   }
 
-  // Buildings
-  for (const building of buildings) {
+  // Buildings (from campusBuildings.js). A building with a known code is updated, a new code is added.
+  for (const building of campusBuildings) {
+    if (building.department && !departmentIds[building.department]) {
+      throw new Error(`Building ${building.code} uses an unknown department code: ${building.department}`)
+    }
+
     const departmentId = building.department ? departmentIds[building.department] : null
+
     await db.query(
       `INSERT INTO buildings (code, name, latitude, longitude, department_id)
        VALUES ($1, $2, $3, $4, $5)
@@ -83,7 +76,9 @@ export async function runSeed(db) {
     )
   }
 
-  console.log(`Seeded ${departments.length} departments, ${buildings.length} buildings, ${demoUsers.length} demo accounts.`)
+  console.log(
+    `Seeded ${departments.length} departments, ${campusBuildings.length} buildings, ${demoUsers.length} demo accounts.`
+  )
 }
 
 // ---------------------------------------------------------------
