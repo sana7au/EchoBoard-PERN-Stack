@@ -1,9 +1,78 @@
+import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 
 // The status of a poll worked out from its dates, so it is right even in the minute before the cron job runs.
 export const EFFECTIVE_STATUS = `CASE WHEN p.status = 'closed' OR p.closes_at <= NOW() THEN 'closed'
               WHEN p.opens_at > NOW() THEN 'upcoming'
               ELSE 'open' END`
+
+// Results split by department (FR29, H17).
+// A department group is only returned when it has at least MIN_GROUP_SIZE voters, so a small group
+// cannot be identified. Smaller groups are left out completely: no name, no numbers. Only the count of
+// hidden groups is given, so the page can say that something is hidden.
+// optionRows: the option rows of the tally (id, position), so every group lists the options in poll order.
+// A failure here must never break the main results, so it is logged and the split is simply left out.
+async function loadDepartmentSplit(db, pollId, optionRows) {
+  try {
+    const minGroupSize = config.minGroupSize
+
+    const found = await db.query(
+      `SELECT d.id, d.code, d.name, COUNT(*)::int AS voters
+       FROM poll_votes pv
+       JOIN departments d ON d.id = pv.voter_department_id
+       WHERE pv.poll_id = $1
+       GROUP BY d.id
+       ORDER BY voters DESC, d.name ASC`,
+      [pollId]
+    )
+
+    const big = found.rows.filter((row) => row.voters >= minGroupSize)
+    const hiddenGroups = found.rows.length - big.length
+
+    // Option counts are only read for the groups that are allowed to show
+    let tallies = []
+
+    if (big.length > 0) {
+      const counted = await db.query(
+        `SELECT pv.voter_department_id AS department_id, vo.option_id, COUNT(*)::int AS votes
+         FROM poll_votes pv
+         JOIN poll_vote_options vo ON vo.vote_id = pv.id
+         WHERE pv.poll_id = $1 AND pv.voter_department_id = ANY($2::uuid[])
+         GROUP BY pv.voter_department_id, vo.option_id`,
+        [pollId, big.map((row) => row.id)]
+      )
+
+      tallies = counted.rows
+    }
+
+    const groups = big.map((group) => {
+      const votesByOption = new Map(
+        tallies.filter((row) => row.department_id === group.id).map((row) => [row.option_id, row.votes])
+      )
+
+      return {
+        departmentId: group.id,
+        code: group.code,
+        name: group.name,
+        voters: group.voters,
+        options: optionRows.map((option) => {
+          const votes = votesByOption.get(option.id) || 0
+
+          return {
+            id: option.id,
+            votes,
+            percent: Math.min(100, Math.round((votes / group.voters) * 1000) / 10)
+          }
+        })
+      }
+    })
+
+    return { minGroupSize, groups, hiddenGroups }
+  } catch (error) {
+    console.error('Department split failed:', error.message)
+    return null
+  }
+}
 
 // The results of one poll. Used by the results route, by the vote answer and by the live updates (Socket.io),
 // so all three always follow the same rule:
@@ -50,6 +119,7 @@ export async function loadResults(db, pollId) {
   )
 
   const totalVotes = tally.rows.length > 0 ? tally.rows[0].total_votes : 0
+  const split = await loadDepartmentSplit(db, pollId, tally.rows)
 
   return {
     ...base,
@@ -62,6 +132,8 @@ export async function loadResults(db, pollId) {
       position: option.position,
       votes: option.votes,
       percent: totalVotes > 0 ? Math.round((option.votes / totalVotes) * 1000) / 10 : 0
-    }))
+    })),
+    // Department breakdown with the minimum group size rule (null if it could not be loaded)
+    split
   }
 }

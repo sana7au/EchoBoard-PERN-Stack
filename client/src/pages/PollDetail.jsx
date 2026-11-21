@@ -14,6 +14,7 @@ import PollStatusChip from '../components/PollStatusChip.jsx'
 import Countdown from '../components/Countdown.jsx'
 import VotePanel from '../components/VotePanel.jsx'
 import PollResultBars from '../components/PollResultBars.jsx'
+import PollDepartmentSplit from '../components/PollDepartmentSplit.jsx'
 import { Skeleton } from '../components/Skeleton.jsx'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -328,6 +329,7 @@ export default function PollDetail() {
           {status !== 'upcoming' && results && results.visible && (
             <div className="mt-4">
               <PollResultBars options={poll.options} results={results} myOptionIds={poll.myOptionIds || []} />
+              <PollDepartmentSplit split={results.split} options={poll.options} />
             </div>
           )}
         </section>

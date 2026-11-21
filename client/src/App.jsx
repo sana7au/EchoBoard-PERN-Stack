@@ -6,6 +6,7 @@ import PostFeedback from './pages/PostFeedback.jsx'
 import MyPosts from './pages/MyPosts.jsx'
 import Polls from './pages/Polls.jsx'
 import PollDetail from './pages/PollDetail.jsx'
+import CreatePoll from './pages/CreatePoll.jsx'
 import AppLayout from './components/AppLayout.jsx'
 import AuthGateModal from './components/AuthGateModal.jsx'
 import PlaceholderPage from './components/PlaceholderPage.jsx'
@@ -19,7 +20,8 @@ const REAL_PAGES = new Set([
   '/feedback/mine',
   '/polls',
   '/polls/upcoming',
-  '/polls/completed'
+  '/polls/completed',
+  '/polls/new'
 ])
 
 export default function App() {
@@ -37,6 +39,7 @@ export default function App() {
           <Route path="/polls" element={<Polls />} />
           <Route path="/polls/upcoming" element={<Polls />} />
           <Route path="/polls/completed" element={<Polls />} />
+          <Route path="/polls/new" element={<CreatePoll />} />
           <Route path="/polls/:id" element={<PollDetail />} />
           {ALL_PAGES.filter((page) => !REAL_PAGES.has(page.path)).map((page) => (
             <Route
