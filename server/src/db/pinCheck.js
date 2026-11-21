@@ -1,6 +1,6 @@
 import pool from './pool.js'
 
-// H21 check: puts demo posts on your buildings so the map shows every pin state.
+// Demo posts for the campus map: every pin state, every category, dates spread over the last 40 days.
 //
 //   node src/db/pinCheck.js            adds demo posts (and first removes the ones from an earlier run)
 //   node src/db/pinCheck.js --clean    only removes the demo posts
@@ -20,17 +20,33 @@ const TEXTS = {
   negative: 'This keeps breaking and nobody seems to fix it.'
 }
 
-// kind null means "no feedback", so that building stays empty (the dashed pin).
+// Each building gets a mix of posts. An empty mix means "no feedback", so that building stays an empty dashed pin.
+// The averages are far from the thresholds (0.2 and -0.2), so the pin shape is clear.
 // The last pattern has more than 99 posts, to check the "99+" badge.
 const PATTERNS = [
-  { kind: 'positive', count: 3 },
-  { kind: 'neutral', count: 2 },
-  { kind: 'negative', count: 4 },
-  { kind: null, count: 0 },
-  { kind: 'negative', count: 1 },
-  { kind: 'positive', count: 12 },
-  { kind: 'neutral', count: 1 },
-  { kind: 'negative', count: 100 }
+  { mix: [{ kind: 'positive', count: 3 }] },
+  { mix: [{ kind: 'neutral', count: 2 }] },
+  {
+    mix: [
+      { kind: 'negative', count: 4 },
+      { kind: 'positive', count: 1 }
+    ]
+  },
+  { mix: [] },
+  { mix: [{ kind: 'negative', count: 1 }] },
+  {
+    mix: [
+      { kind: 'positive', count: 12 },
+      { kind: 'negative', count: 2 }
+    ]
+  },
+  {
+    mix: [
+      { kind: 'neutral', count: 3 },
+      { kind: 'negative', count: 1 }
+    ]
+  },
+  { mix: [{ kind: 'negative', count: 100 }] }
 ]
 
 async function removeDemoPosts() {
@@ -60,39 +76,45 @@ async function run() {
   for (const [index, building] of buildings.rows.entries()) {
     const pattern = PATTERNS[index % PATTERNS.length]
 
-    if (!pattern.kind) {
+    if (pattern.mix.length === 0) {
       console.log(`  ${building.name.padEnd(34)} no feedback (empty dashed pin)`)
       continue
     }
 
-    // One statement adds all the posts of this building. Published, so they show on the map at once.
-    await pool.query(
-      `INSERT INTO posts
-         (author_hash, category, target, rating, content, sentiment_label, sentiment_score, status, building_id, editable_until)
-       SELECT $1::text || '-' || g::text,
-              'facility',
-              $2::text,
-              $3::smallint,
-              $4::text || ' (demo ' || g::text || ')',
-              $5::text,
-              $6::double precision,
-              'published',
-              $7::uuid,
-              NOW()
-       FROM generate_series(1, $8::int) AS g`,
-      [
-        `${PREFIX}${building.code}`,
-        building.name.slice(0, 100),
-        RATINGS[pattern.kind],
-        TEXTS[pattern.kind],
-        pattern.kind,
-        SCORES[pattern.kind],
-        building.id,
-        pattern.count
-      ]
-    )
+    for (const part of pattern.mix) {
+      // One statement adds all the posts of one kind for this building. Published, so they show at once.
+      // The category cycles through all five values and created_at goes back up to 39 days.
+      await pool.query(
+        `INSERT INTO posts
+           (author_hash, category, target, rating, content, sentiment_label, sentiment_score, status,
+            building_id, editable_until, created_at)
+         SELECT $1::text || '-' || g::text,
+                (ARRAY['facility', 'course', 'event', 'faculty', 'other'])[1 + (g % 5)],
+                $2::text,
+                $3::smallint,
+                $4::text || ' (demo ' || g::text || ')',
+                $5::text,
+                $6::double precision,
+                'published',
+                $7::uuid,
+                NOW(),
+                NOW() - (INTERVAL '1 day' * ((g * 7) % 40))
+         FROM generate_series(1, $8::int) AS g`,
+        [
+          `${PREFIX}${building.code}-${part.kind}`,
+          building.name.slice(0, 100),
+          RATINGS[part.kind],
+          TEXTS[part.kind],
+          part.kind,
+          SCORES[part.kind],
+          building.id,
+          part.count
+        ]
+      )
+    }
 
-    console.log(`  ${building.name.padEnd(34)} ${String(pattern.count).padStart(3)} ${pattern.kind} posts`)
+    const summary = pattern.mix.map((part) => `${part.count} ${part.kind}`).join(', ')
+    console.log(`  ${building.name.padEnd(34)} ${summary}`)
   }
 
   console.log('\nDone. Open /map to see the pins. Remove the demo posts with: node src/db/pinCheck.js --clean')

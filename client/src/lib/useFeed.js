@@ -3,7 +3,7 @@ import { api } from './api.js'
 import { PAGE_SIZE } from './feed.js'
 
 // Builds the query string for GET /api/posts. Empty filters are left out.
-function buildQuery({ q, category, sentiment, sort }, cursor) {
+function buildQuery({ q, category, sentiment, buildingId, sort }, cursor) {
   const params = new URLSearchParams()
 
   params.set('limit', String(PAGE_SIZE))
@@ -12,6 +12,7 @@ function buildQuery({ q, category, sentiment, sort }, cursor) {
   if (q) params.set('q', q)
   if (category) params.set('category', category)
   if (sentiment) params.set('sentiment', sentiment)
+  if (buildingId) params.set('buildingId', buildingId)
   if (cursor) params.set('cursor', cursor)
 
   return params.toString()
@@ -29,6 +30,7 @@ const NO_MORE = { key: null, loading: false, error: '' }
  * loadMore() appends the next page using the cursor from the API.
  * patchPost(id, changes) updates one card in place (used for the optimistic me-too).
  *
+ * buildingId: only the feedback of this building ('' for all). The campus map links here (H22).
  * viewer: the signed-in user's id (or ''). The feed is public, but when a token exists it is sent so the
  *         server can mark which posts this person supported, reported or wrote. A new viewer reloads the feed.
  * enabled: false while the session is still being restored, so the feed loads once with the right viewer.
@@ -36,13 +38,13 @@ const NO_MORE = { key: null, loading: false, error: '' }
  * Every result is stamped with the key of the filters it was loaded for. The status is worked out from
  * that stamp, so a late answer for old filters can never show up under new ones.
  */
-export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = true }) {
+export function useFeed({ q, category, sentiment, buildingId = '', sort, viewer = '', enabled = true }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [state, setState] = useState(EMPTY)
   const [more, setMore] = useState(NO_MORE)
   const moreController = useRef(null)
 
-  const key = `${q}|${category}|${sentiment}|${sort}|${viewer}|${reloadKey}`
+  const key = `${q}|${category}|${sentiment}|${buildingId}|${sort}|${viewer}|${reloadKey}`
 
   useEffect(() => {
     if (!enabled) return undefined
@@ -50,7 +52,7 @@ export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = t
     const controller = new AbortController()
 
     // silent: a stale token on this public page must not open the login window
-    api(`/posts?${buildQuery({ q, category, sentiment, sort }, null)}`, {
+    api(`/posts?${buildQuery({ q, category, sentiment, buildingId, sort }, null)}`, {
       silent: true,
       signal: controller.signal
     })
@@ -66,7 +68,7 @@ export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = t
       controller.abort()
       if (moreController.current) moreController.current.abort()
     }
-  }, [enabled, key, q, category, sentiment, sort])
+  }, [enabled, key, q, category, sentiment, buildingId, sort])
 
   const settled = state.key === key
   const status = settled ? (state.error ? 'error' : 'ready') : state.posts.length > 0 ? 'refreshing' : 'loading'
@@ -83,7 +85,7 @@ export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = t
     setMore({ key, loading: true, error: '' })
 
     try {
-      const data = await api(`/posts?${buildQuery({ q, category, sentiment, sort }, state.nextCursor)}`, {
+      const data = await api(`/posts?${buildQuery({ q, category, sentiment, buildingId, sort }, state.nextCursor)}`, {
         silent: true,
         signal: controller.signal
       })
@@ -106,7 +108,7 @@ export function useFeed({ q, category, sentiment, sort, viewer = '', enabled = t
       if (error.name === 'AbortError') return
       setMore((current) => (current.key === key ? { key, loading: false, error: error.message } : current))
     }
-  }, [key, q, category, sentiment, sort, state, status, loadingMore])
+  }, [key, q, category, sentiment, buildingId, sort, state, status, loadingMore])
 
   const reload = useCallback(() => setReloadKey((current) => current + 1), [])
 

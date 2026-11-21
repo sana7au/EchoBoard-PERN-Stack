@@ -604,3 +604,22 @@ body {
     transform: none;
   }
 }
+
+
+
+/* Selected building on the campus map (H22): a dark ring that does not depend on color */
+.eb-pin-wrap.eb-selected {
+  outline: 3px solid #134e4a;
+  outline-offset: 2px;
+  border-radius: 9999px;
+}
+
+.eb-pin-wrap.eb-selected .eb-pin {
+  transform: scale(1.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eb-pin-wrap.eb-selected .eb-pin {
+    transform: none;
+  }
+}

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { CircleAlert, Eraser, Lock, LoaderCircle, Pencil, RotateCcw, Search, SearchX, X } from 'lucide-react'
+import { Building2, CircleAlert, Eraser, Lock, LoaderCircle, Pencil, RotateCcw, Search, SearchX, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
 import { api } from '../lib/api.js'
 import { gateStatus } from '../lib/gates.js'
 import { CATEGORIES, SENTIMENTS, SORT_OPTIONS } from '../lib/feed.js'
 import { useFeed } from '../lib/useFeed.js'
+import { useBuildings } from '../lib/useBuildings.js'
 import { usePostActions } from '../lib/usePostActions.js'
 import PostCard from '../components/PostCard.jsx'
 import SortMenu from '../components/SortMenu.jsx'
@@ -61,11 +62,16 @@ export default function Feedback() {
   const sentimentParam = searchParams.get('sentiment')
   const sortParam = searchParams.get('sort')
   const postParam = searchParams.get('post')
+  const buildingParam = searchParams.get('building')
 
   const category = CATEGORY_VALUES.includes(categoryParam) ? categoryParam : ''
   const sentiment = SENTIMENT_VALUES.includes(sentimentParam) ? sentimentParam : ''
   const sort = SORT_VALUES.includes(sortParam) ? sortParam : defaultSort
   const openId = postParam && UUID_PATTERN.test(postParam) ? postParam : ''
+  // ?building= narrows the feed to one building (the campus map links here). A broken value is ignored.
+  const buildingId = buildingParam && UUID_PATTERN.test(buildingParam) ? buildingParam : ''
+  const buildings = useBuildings()
+  const buildingName = (buildings.buildings.find((item) => item.id === buildingId) || {}).name || 'this building'
 
   const [searchText, setSearchText] = useState(q)
   const [syncedQ, setSyncedQ] = useState(q)
@@ -114,10 +120,11 @@ export default function Feedback() {
 
   // The feed waits for the session check, so it loads once with the right viewer
   // (a signed-in student gets their own me-too and report marks).
-  const { posts, status, error, hasMore, loadingMore, moreError, loadMore, reload, patchPost } = useFeed({
+   const { posts, status, error, hasMore, loadingMore, moreError, loadMore, reload, patchPost } = useFeed({
     q,
     category,
     sentiment,
+    buildingId,
     sort,
     viewer: user ? user.id : '',
     enabled: !authLoading
@@ -166,13 +173,13 @@ export default function Feedback() {
   const openPost = (post) => setParams({ post: post.id })
   const closePost = () => setParams({ post: '' }, true)
 
-  const hasFilters = Boolean(q || category || sentiment)
+  const hasFilters = Boolean(q || category || sentiment || buildingId)
   const refreshing = status === 'refreshing'
   const sortLabel = SORT_OPTIONS.find((option) => option.value === sort)?.label.toLowerCase()
 
-  const clearFilters = () => {
+   const clearFilters = () => {
     setSearchText('')
-    setParams({ q: '', category: '', sentiment: '' })
+    setParams({ q: '', category: '', sentiment: '', building: '' })
   }
 
   const postLocked = gateStatus(user, 'post_feedback') !== 'ok'
@@ -291,7 +298,21 @@ export default function Feedback() {
             ))}
           </div>
         </div>
-
+        {buildingId && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-xs text-text-muted">Showing feedback for</span>
+            <button
+              type="button"
+              onClick={() => setParams({ building: '' })}
+              aria-label={`Remove the building filter: ${buildingName}`}
+              className={`${chipBase} border-deep-teal bg-deep-teal text-white`}
+            >
+              <Building2 size={15} aria-hidden="true" />
+              {buildingName}
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {/* Result line (fixed height, so it never pushes the cards around) */}
         <div className="mt-4 flex h-8 items-center justify-between gap-3">
           <p aria-live="polite" className="flex items-center gap-2 text-sm text-text-muted">

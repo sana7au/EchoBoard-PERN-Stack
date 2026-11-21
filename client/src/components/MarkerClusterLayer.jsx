@@ -19,8 +19,7 @@ function pinIcon(pin) {
     className: 'eb-pin-wrap',
     html: pinMarkup(kindOf(pin.stats), pin.stats.posts),
     iconSize: [PIN_SIZE, PIN_SIZE],
-    iconAnchor: [PIN_SIZE / 2, PIN_SIZE / 2],
-    popupAnchor: [0, -PIN_SIZE / 2]
+    iconAnchor: [PIN_SIZE / 2, PIN_SIZE / 2]
   })
 }
 
@@ -39,9 +38,8 @@ function clusterIcon(cluster) {
 }
 
 // Text built from DOM nodes with textContent, so a building name can never inject HTML
-function textBlock(tag, className, text) {
+function textBlock(tag, text) {
   const node = document.createElement(tag)
-  if (className) node.className = className
   node.textContent = text
   return node
 }
@@ -49,26 +47,24 @@ function textBlock(tag, className, text) {
 function buildTooltip(pin) {
   const root = document.createElement('div')
   root.className = 'eb-tip'
-  root.appendChild(textBlock('strong', '', pin.name))
-  root.appendChild(textBlock('span', '', describe(pin)))
+  root.appendChild(textBlock('strong', pin.name))
+  root.appendChild(textBlock('span', describe(pin)))
   return root
 }
 
-function buildPopup(pin) {
-  const root = document.createElement('div')
-  root.className = 'eb-popup'
-  root.appendChild(textBlock('strong', '', pin.name))
-  root.appendChild(textBlock('div', '', pin.department ? pin.department.name : 'Shared by all departments'))
-  root.appendChild(textBlock('div', '', describe(pin)))
+// The selected pin gets a ring and rises above its neighbours. The class goes on the existing element,
+// so the pin does not play its drop-in animation again. A pin inside a cluster has no element yet:
+// it gets the class when it appears (the "add" event).
+function applySelected(marker, selected) {
+  const element = marker.getElement()
 
-  if (pin.stats.posts > 0) {
-    root.appendChild(textBlock('div', '', `${pin.stats.negative} negative`))
-  }
+  if (element) element.classList.toggle('eb-selected', selected)
 
-  return root
+  marker.setZIndexOffset(selected ? 1000 : 0)
 }
 
-function createMarker(pin, canHover) {
+// handlers.select(id) picks the building. handlers.selectedId() says which one is picked now.
+function createMarker(pin, canHover, handlers) {
   const marker = L.marker([pin.latitude, pin.longitude], {
     icon: pinIcon(pin),
     keyboard: true,
@@ -76,15 +72,16 @@ function createMarker(pin, canHover) {
     posts: pin.stats.posts
   })
 
-  marker.bindPopup(buildPopup(pin))
-
-  // A tooltip on hover. A touch screen has no hover, so a tap shows only the popup there.
+  // A tooltip on hover. A touch screen has no hover, so a tap only selects the building there.
   if (canHover) {
     marker.bindTooltip(buildTooltip(pin), { direction: 'top', offset: [0, -PIN_SIZE / 2], opacity: 1, className: 'eb-tooltip' })
   }
 
-  // The popup replaces the tooltip while it is open
-  marker.on('popupopen', () => marker.closeTooltip())
+  // A click (and the Enter key on a focused pin) selects the building and opens its panel
+  marker.on('click', () => {
+    marker.closeTooltip()
+    handlers.select(pin.id)
+  })
 
   // Runs each time the pin appears on the map (its element is new each time). A divIcon has no alt text,
   // so the name and the sentiment are put in an aria-label. Keyboard focus shows the tooltip like hovering does.
@@ -95,21 +92,32 @@ function createMarker(pin, canHover) {
     element.setAttribute('aria-label', `${pin.name}. ${describe(pin)}. Press Enter for details.`)
     element.addEventListener('focus', () => marker.openTooltip())
     element.addEventListener('blur', () => marker.closeTooltip())
+
+    applySelected(marker, pin.id === handlers.selectedId())
   })
 
   return marker
 }
 
-// Anything that changes how a pin looks or what its popup says
+// Anything that changes how a pin looks or what its tooltip says
 function signatureOf(pin) {
   return [pin.name, pin.latitude, pin.longitude, pin.stats.posts, pin.stats.negative, pin.stats.sentiment].join('|')
 }
 
-// A marker cluster group inside the react-leaflet map. pins: the rows from GET /api/map/pins.
-export default function MarkerClusterLayer({ pins }) {
+// A marker cluster group inside the react-leaflet map.
+//   pins        the rows from GET /api/map/pins
+//   selectedId  the building whose panel is open ('' for none)
+//   onSelect    called with a building id when its pin is clicked
+export default function MarkerClusterLayer({ pins, selectedId, onSelect }) {
   const map = useMap()
   const groupRef = useRef(null)
   const markersRef = useRef(new Map()) // building id -> { marker, signature }
+  const selectedRef = useRef(selectedId)
+  const onSelectRef = useRef(onSelect)
+
+  useEffect(() => {
+    onSelectRef.current = onSelect
+  }, [onSelect])
 
   // The cluster group lives as long as the map does
   useEffect(() => {
@@ -144,6 +152,11 @@ export default function MarkerClusterLayer({ pins }) {
     const known = markersRef.current
     const wanted = new Set(pins.map((pin) => pin.id))
 
+    const handlers = {
+      select: (id) => onSelectRef.current(id),
+      selectedId: () => selectedRef.current
+    }
+
     const gone = []
 
     for (const [id, entry] of known) {
@@ -164,13 +177,22 @@ export default function MarkerClusterLayer({ pins }) {
       if (existing && existing.signature === signature) continue
       if (existing) group.removeLayer(existing.marker)
 
-      const marker = createMarker(pin, canHover)
+      const marker = createMarker(pin, canHover, handlers)
       known.set(pin.id, { marker, signature })
       fresh.push(marker)
     }
 
     if (fresh.length > 0) group.addLayers(fresh)
   }, [pins, map])
+
+  // The selected pin gets its ring. This runs after the pins are in place.
+  useEffect(() => {
+    selectedRef.current = selectedId
+
+    for (const [id, entry] of markersRef.current) {
+      applySelected(entry.marker, id === selectedId)
+    }
+  }, [selectedId, pins, map])
 
   return null
 }

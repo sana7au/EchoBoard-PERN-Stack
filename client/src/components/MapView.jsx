@@ -47,13 +47,36 @@ function ViewWatcher({ onViewChange }) {
   return null
 }
 
+// On a phone the bottom sheet covers the lower part of the map. When a building is selected, the map slides
+// so its pin sits in the upper quarter. It only moves when the selection changes, never while the person drags.
+function FocusSelected({ pin, enabled }) {
+  const map = useMap()
+  const id = pin ? pin.id : ''
+
+  useEffect(() => {
+    if (!pin || !enabled) return
+
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const size = map.getSize()
+    const point = map.latLngToContainerPoint([pin.latitude, pin.longitude])
+
+    map.panBy([point.x - size.x / 2, point.y - size.y * 0.25], { animate: !reduceMotion })
+  }, [id])
+
+  return null
+}
+
 /**
  * The campus map.
  *   bounds        [[south, west], [north, east]] to fit at the start, or null to use the fallback center
  *   pins          the buildings inside the visible area (from useMapPins)
  *   onViewChange  called with { south, west, north, east } after every move (must be a stable function)
+ *   selectedId    the building whose panel is open ('' for none)
+ *   selectedPin   the pin of that building when it is on the map (or null)
+ *   onSelect      called with a building id when its pin is clicked
+ *   panToTop      true on a phone, so a selected pin slides above the bottom sheet
  */
-export default function MapView({ bounds, pins, onViewChange }) {
+export default function MapView({ bounds, pins, onViewChange, selectedId, selectedPin, onSelect, panToTop }) {
   const tileRef = useRef(null)
   const errorCount = useRef(0)
   const failedRef = useRef(false)
@@ -112,8 +135,9 @@ export default function MapView({ bounds, pins, onViewChange }) {
           maxZoom={MAX_ZOOM}
           eventHandlers={{ tileerror: handleTileError, tileload: handleTileLoad }}
         />
-        <MarkerClusterLayer pins={pins} />
+        <MarkerClusterLayer pins={pins} selectedId={selectedId} onSelect={onSelect} />
         <ViewWatcher onViewChange={onViewChange} />
+        <FocusSelected pin={selectedPin} enabled={panToTop} />
       </MapContainer>
 
       {tilesFailed && (
