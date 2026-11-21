@@ -4,9 +4,10 @@ import { Building2, CircleAlert, LoaderCircle, RotateCcw } from 'lucide-react'
 import { useBuildingList } from '../lib/useBuildingList.js'
 import { useMapPins } from '../lib/useMapPins.js'
 import MapView from '../components/MapView.jsx'
+import MapLegend from '../components/MapLegend.jsx'
 import { Skeleton } from '../components/Skeleton.jsx'
 
-// The campus map page (/map). H21 adds pin color and the legend, H22 the filters and the building panel.
+// The campus map page (/map). H22 adds the filters and the building panel.
 export default function CampusMap() {
   const list = useBuildingList()
   const { pins, truncated, limit, status, error, requestBounds, retry } = useMapPins()
@@ -38,8 +39,9 @@ export default function CampusMap() {
         <div>
           <h1 className="font-heading text-3xl font-bold text-ink-teal sm:text-4xl">Campus map</h1>
           <p className="mt-2 max-w-xl text-text-muted">
-            See which buildings students are talking about. The number on a pin is how many feedback posts that
-            building has. Pins that are close together merge into a bubble, so zoom in to split them.
+            See which buildings students are talking about. A green circle is mostly positive, a grey square is mixed,
+            and an orange triangle is mostly negative. The number is how many feedback posts the building has. Pins that
+            are close together merge into a bubble, so zoom in to split them.
           </p>
         </div>
 
@@ -101,6 +103,10 @@ export default function CampusMap() {
             <Skeleton className="h-full w-full rounded-xl" />
           </div>
         )}
+      </div>
+
+      <div className="mt-6">
+        <MapLegend />
       </div>
 
       <p className="mt-4 text-xs text-text-muted">

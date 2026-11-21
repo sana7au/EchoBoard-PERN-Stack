@@ -423,7 +423,7 @@ body {
 
 
 
-/* Campus map (H20) */
+/* Campus map (H20, pin design H21) */
 .leaflet-container.eb-map {
   /* Leaflet's panes use z-index up to 700. A stacking context keeps them below the navbar and the dialogs. */
   isolation: isolate;
@@ -436,43 +436,150 @@ body {
   to { opacity: 1; transform: none; }
 }
 
+@keyframes eb-cluster-pop {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: none; }
+}
+
 .eb-pin-wrap,
 .eb-cluster {
   background: transparent;
   border: 0;
 }
 
-.eb-pin {
-  display: flex;
-  width: 36px;
-  height: 36px;
-  align-items: center;
-  justify-content: center;
+/* A keyboard user sees which pin has focus */
+.eb-pin-wrap:focus-visible,
+.eb-cluster:focus-visible {
+  outline: 3px solid #2dd4bf;
+  outline-offset: 3px;
   border-radius: 9999px;
-  border: 3px solid #ffffff;
-  background: #0f766e;
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 600;
-  box-shadow: 0 2px 8px rgba(19, 78, 74, 0.45);
-  animation: eb-pin-drop 400ms cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
 }
 
+/* The pin: a shape with a symbol inside and a count badge. The size can be changed with --eb-pin-size (the legend does). */
+.eb-pin {
+  --eb-pin-size: 40px;
+  position: relative;
+  display: block;
+  width: var(--eb-pin-size);
+  height: var(--eb-pin-size);
+  filter: drop-shadow(0 2px 3px rgba(19, 78, 74, 0.45));
+  transition: transform 150ms ease;
+  /* backwards, not both: after the drop-in ends, the hover effect can use transform again */
+  animation: eb-pin-drop 400ms cubic-bezier(0.2, 0.9, 0.3, 1.2) backwards;
+}
+
+.eb-pin--static {
+  animation: none;
+}
+
+.eb-pin-wrap:hover .eb-pin {
+  transform: scale(1.1);
+}
+
+.eb-pin svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.eb-pin-shape {
+  stroke: #ffffff;
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+.eb-pin-glyph {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Colorblind-safe colors. The shape and the symbol carry the meaning too. */
+.eb-pin--positive .eb-pin-shape { fill: #009e73; }
+.eb-pin--neutral .eb-pin-shape { fill: #8c8573; }
+.eb-pin--negative .eb-pin-shape { fill: #d55e00; }
+
+/* No feedback yet: an empty dashed circle, different from every other pin even without color */
+.eb-pin--none .eb-pin-shape {
+  fill: #ffffff;
+  stroke: #8c8573;
+  stroke-width: 2.5;
+  stroke-dasharray: 4 3;
+}
+
+.eb-pin-count {
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  display: flex;
+  min-width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border: 2px solid #ffffff;
+  border-radius: 9999px;
+  background: #134e4a;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* The triangle is narrow at the top, so its badge sits lower, next to the slanted edge */
+.eb-pin--negative .eb-pin-count {
+  top: 10px;
+  right: -8px;
+}
+
+/* A bubble that stands for several buildings */
 .eb-cluster-bubble {
   display: flex;
   width: 44px;
   height: 44px;
   align-items: center;
   justify-content: center;
-  border-radius: 9999px;
   border: 3px solid #0f766e;
+  border-radius: 9999px;
   background: #f6e9c9;
   color: #134e4a;
   font-size: 15px;
   font-weight: 700;
   box-shadow: 0 2px 8px rgba(19, 78, 74, 0.35);
+  animation: eb-cluster-pop 300ms ease backwards;
 }
 
+/* Text for screen readers only */
+.eb-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Hover tooltip */
+.leaflet-tooltip.eb-tooltip {
+  padding: 6px 10px;
+  border: 1px solid #e7e1d3;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2d2b;
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 8px 20px rgba(19, 78, 74, 0.18);
+}
+
+.eb-tip strong {
+  display: block;
+  color: #134e4a;
+}
+
+/* Click popup */
 .eb-popup {
   font-size: 13px;
   line-height: 1.45;
@@ -487,7 +594,13 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .eb-pin {
+  .eb-pin,
+  .eb-cluster-bubble {
     animation: none;
+    transition: none;
+  }
+
+  .eb-pin-wrap:hover .eb-pin {
+    transform: none;
   }
 }

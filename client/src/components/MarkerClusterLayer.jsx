@@ -1,69 +1,102 @@
 import { useEffect, useRef } from 'react'
 import { useMap } from 'react-leaflet'
 import L from '../lib/leafletCluster.js'
+import { PIN_INFO, kindOf, pinMarkup } from '../lib/pinStyle.js'
 
-const SENTIMENT_WORDS = { positive: 'Positive', neutral: 'Neutral', negative: 'Negative' }
+const PIN_SIZE = 40
 
-// The pin: a round badge with the number of feedback posts of the building (H21 adds color and shape)
-function pinIcon(pin) {
+// "Negative · 4 feedback posts" or "No feedback yet". The sentiment is in words, never color alone.
+function describe(pin) {
   const posts = pin.stats.posts
-  const label = posts > 99 ? '99+' : String(posts)
 
+  if (posts === 0) return 'No feedback yet'
+
+  return `${PIN_INFO[kindOf(pin.stats)].short} · ${posts} feedback ${posts === 1 ? 'post' : 'posts'}`
+}
+
+function pinIcon(pin) {
   return L.divIcon({
     className: 'eb-pin-wrap',
-    html: `<span class="eb-pin">${label}</span>`,
-    iconSize: [36, 36],
-    iconAnchor: [18, 18],
-    popupAnchor: [0, -20]
+    html: pinMarkup(kindOf(pin.stats), pin.stats.posts),
+    iconSize: [PIN_SIZE, PIN_SIZE],
+    iconAnchor: [PIN_SIZE / 2, PIN_SIZE / 2],
+    popupAnchor: [0, -PIN_SIZE / 2]
   })
 }
 
 // The bubble that stands for several buildings that are close together at this zoom level
 function clusterIcon(cluster) {
+  const buildings = cluster.getChildCount()
+  const posts = cluster.getAllChildMarkers().reduce((sum, marker) => sum + (marker.options.posts || 0), 0)
+
   return L.divIcon({
     className: 'eb-cluster',
-    html: `<span class="eb-cluster-bubble">${cluster.getChildCount()}</span>`,
+    html:
+      `<span class="eb-cluster-bubble">${buildings}` +
+      `<span class="eb-sr"> buildings with ${posts} feedback posts. Press Enter to zoom in.</span></span>`,
     iconSize: L.point(44, 44)
   })
 }
 
-// The popup is built from DOM nodes with textContent, so a building name can never inject HTML
+// Text built from DOM nodes with textContent, so a building name can never inject HTML
+function textBlock(tag, className, text) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  node.textContent = text
+  return node
+}
+
+function buildTooltip(pin) {
+  const root = document.createElement('div')
+  root.className = 'eb-tip'
+  root.appendChild(textBlock('strong', '', pin.name))
+  root.appendChild(textBlock('span', '', describe(pin)))
+  return root
+}
+
 function buildPopup(pin) {
   const root = document.createElement('div')
   root.className = 'eb-popup'
+  root.appendChild(textBlock('strong', '', pin.name))
+  root.appendChild(textBlock('div', '', pin.department ? pin.department.name : 'Shared by all departments'))
+  root.appendChild(textBlock('div', '', describe(pin)))
 
-  const title = document.createElement('strong')
-  title.textContent = pin.name
-  root.appendChild(title)
-
-  const lines = [
-    pin.department ? pin.department.name : 'Shared by all departments',
-    `${pin.stats.posts} feedback ${pin.stats.posts === 1 ? 'post' : 'posts'}`
-  ]
-
-  if (pin.stats.posts > 0 && pin.stats.sentiment) {
-    lines.push(`Average: ${SENTIMENT_WORDS[pin.stats.sentiment]} (${pin.stats.negative} negative)`)
-  }
-
-  for (const text of lines) {
-    const line = document.createElement('div')
-    line.textContent = text
-    root.appendChild(line)
+  if (pin.stats.posts > 0) {
+    root.appendChild(textBlock('div', '', `${pin.stats.negative} negative`))
   }
 
   return root
 }
 
-function createMarker(pin) {
+function createMarker(pin, canHover) {
   const marker = L.marker([pin.latitude, pin.longitude], {
     icon: pinIcon(pin),
-    title: pin.name,
-    alt: pin.name,
     keyboard: true,
-    riseOnHover: true
+    riseOnHover: true,
+    posts: pin.stats.posts
   })
 
   marker.bindPopup(buildPopup(pin))
+
+  // A tooltip on hover. A touch screen has no hover, so a tap shows only the popup there.
+  if (canHover) {
+    marker.bindTooltip(buildTooltip(pin), { direction: 'top', offset: [0, -PIN_SIZE / 2], opacity: 1, className: 'eb-tooltip' })
+  }
+
+  // The popup replaces the tooltip while it is open
+  marker.on('popupopen', () => marker.closeTooltip())
+
+  // Runs each time the pin appears on the map (its element is new each time). A divIcon has no alt text,
+  // so the name and the sentiment are put in an aria-label. Keyboard focus shows the tooltip like hovering does.
+  marker.on('add', () => {
+    const element = marker.getElement()
+    if (!element) return
+
+    element.setAttribute('aria-label', `${pin.name}. ${describe(pin)}. Press Enter for details.`)
+    element.addEventListener('focus', () => marker.openTooltip())
+    element.addEventListener('blur', () => marker.closeTooltip())
+  })
+
   return marker
 }
 
@@ -107,6 +140,7 @@ export default function MarkerClusterLayer({ pins }) {
     const group = groupRef.current
     if (!group) return
 
+    const canHover = window.matchMedia('(hover: hover)').matches
     const known = markersRef.current
     const wanted = new Set(pins.map((pin) => pin.id))
 
@@ -130,7 +164,7 @@ export default function MarkerClusterLayer({ pins }) {
       if (existing && existing.signature === signature) continue
       if (existing) group.removeLayer(existing.marker)
 
-      const marker = createMarker(pin)
+      const marker = createMarker(pin, canHover)
       known.set(pin.id, { marker, signature })
       fresh.push(marker)
     }
