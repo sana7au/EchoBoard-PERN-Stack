@@ -401,3 +401,22 @@ body {
     animation: none;
   }
 }
+
+
+
+/* Moderation (H18): a handled card slides away before it leaves the list */
+@keyframes mod-leave {
+  to { opacity: 0; transform: translateX(48px) scale(0.98); }
+}
+
+.mod-leave {
+  animation: mod-leave 280ms ease forwards;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mod-leave {
+    animation: none;
+    opacity: 0;
+  }
+}

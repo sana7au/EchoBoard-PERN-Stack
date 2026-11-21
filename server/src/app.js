@@ -8,6 +8,7 @@ import testRouter from './routes/test.js'
 import postsRouter from './routes/posts.js'
 import mapRouter from './routes/map.js'
 import pollsRouter from './routes/polls.js'
+import staffRouter from './routes/staff.js'
 import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
 
@@ -60,6 +61,7 @@ app.get('/api/health', async (req, res) => {
 app.use('/api/auth', authLimiter, authRouter)
 app.use('/api/posts', postsRouter)
 app.use('/api/polls', pollsRouter)
+app.use('/api/staff', staffRouter)
 app.use('/api', mapRouter)
 
 // Temporary guard test routes (removed in H40, never mounted in production)

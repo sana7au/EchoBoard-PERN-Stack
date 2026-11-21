@@ -7,7 +7,9 @@ import MyPosts from './pages/MyPosts.jsx'
 import Polls from './pages/Polls.jsx'
 import PollDetail from './pages/PollDetail.jsx'
 import CreatePoll from './pages/CreatePoll.jsx'
+import Moderation from './pages/staff/Moderation.jsx'
 import AppLayout from './components/AppLayout.jsx'
+import StaffLayout from './components/StaffLayout.jsx'
 import AuthGateModal from './components/AuthGateModal.jsx'
 import PlaceholderPage from './components/PlaceholderPage.jsx'
 import { ALL_PAGES } from './lib/menu.js'
@@ -21,8 +23,24 @@ const REAL_PAGES = new Set([
   '/polls',
   '/polls/upcoming',
   '/polls/completed',
-  '/polls/new'
+  '/polls/new',
+  '/staff/moderation'
 ])
+
+// Placeholders are split in two: public ones, and Staff Console ones that live inside the staff layout
+const PLACEHOLDERS = ALL_PAGES.filter((page) => !REAL_PAGES.has(page.path))
+const PUBLIC_PLACEHOLDERS = PLACEHOLDERS.filter((page) => !page.path.startsWith('/staff'))
+const STAFF_PLACEHOLDERS = PLACEHOLDERS.filter((page) => page.path.startsWith('/staff'))
+
+function placeholderRoute(page) {
+  return (
+    <Route
+      key={page.path}
+      path={page.path}
+      element={<PlaceholderPage title={page.title} description={page.description} />}
+    />
+  )
+}
 
 export default function App() {
   return (
@@ -41,13 +59,14 @@ export default function App() {
           <Route path="/polls/completed" element={<Polls />} />
           <Route path="/polls/new" element={<CreatePoll />} />
           <Route path="/polls/:id" element={<PollDetail />} />
-          {ALL_PAGES.filter((page) => !REAL_PAGES.has(page.path)).map((page) => (
-            <Route
-              key={page.path}
-              path={page.path}
-              element={<PlaceholderPage title={page.title} description={page.description} />}
-            />
-          ))}
+          {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
+
+          {/* Staff Console: one layout checks the role for every page inside it */}
+          <Route path="/staff" element={<Navigate to="/staff/moderation" replace />} />
+          <Route element={<StaffLayout />}>
+            <Route path="/staff/moderation" element={<Moderation />} />
+            {STAFF_PLACEHOLDERS.map(placeholderRoute)}
+          </Route>
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />

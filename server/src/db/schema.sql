@@ -216,3 +216,27 @@ CREATE INDEX IF NOT EXISTS idx_polls_status_closes ON polls (status, closes_at);
 CREATE INDEX IF NOT EXISTS idx_polls_closes ON polls (closes_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_poll_options_text_unique ON poll_options (poll_id, LOWER(option_text));
 CREATE INDEX IF NOT EXISTS idx_poll_vote_options_option ON poll_vote_options (option_id);
+
+
+-- ---------------------------------------------------------------
+-- Group E: Audit (H18)
+-- audit_logs: every staff action. It never stores an author (no author_hash, no user of a post).
+-- actor_id is set to NULL if the staff account is deleted, so the history stays.
+-- details holds only safe context such as the target, the category and the staff member's reason.
+-- ---------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id     UUID REFERENCES users(id) ON DELETE SET NULL,
+  action       VARCHAR(30) NOT NULL,
+  entity_type  VARCHAR(20) NOT NULL,
+  entity_id    UUID,
+  details      JSONB       NOT NULL DEFAULT '{}'::jsonb,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT audit_entity_type_check CHECK (entity_type IN ('post', 'issue', 'poll', 'user'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs (entity_type, created_at DESC);
+
+-- Open reports only, so the Reported tab stays fast
+CREATE INDEX IF NOT EXISTS idx_post_reports_open ON post_reports (post_id) WHERE status = 'open';
