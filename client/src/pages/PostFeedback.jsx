@@ -30,6 +30,7 @@ import {
   validateWrite
 } from '../lib/postForm.js'
 import { useBuildings } from '../lib/useBuildings.js'
+import LocationPicker from '../components/LocationPicker.jsx'
 import FormStepper from '../components/FormStepper.jsx'
 import CharacterRing from '../components/CharacterRing.jsx'
 import StarRatingInput from '../components/StarRatingInput.jsx'
@@ -151,7 +152,6 @@ function StepTopic({ form, errors, update }) {
 // Step 2: text, rating, optional building
 // ---------------------------------------------------------------
 function StepWrite({ form, errors, update }) {
-  const buildings = useBuildings()
   const found = findPersonalDetails(form.content)
 
   return (
@@ -214,75 +214,7 @@ function StepWrite({ form, errors, update }) {
         <FieldError id="error-rating" message={errors.rating} />
       </div>
 
-      <div>
-        <label htmlFor="field-building" className="text-sm font-semibold text-ink-teal">
-          Building <span className="font-normal text-text-muted">(optional)</span>
-        </label>
-        <p className="mt-0.5 text-xs text-text-muted">
-          Only the building is saved, never an exact position. It helps the campus map.
-        </p>
-        <select
-          id="field-building"
-          value={form.buildingId}
-          onChange={(event) => update('buildingId', event.target.value)}
-          disabled={buildings.status !== 'ready'}
-          className={`${inputClass} mt-2 border-[#e7e1d3]`}
-        >
-          <option value="">
-            {buildings.status === 'loading'
-              ? 'Loading buildings...'
-              : buildings.status === 'error'
-                ? 'Building list unavailable'
-                : 'No specific building'}
-          </option>
-          {buildings.buildings.map((building) => (
-            <option key={building.id} value={building.id}>
-              {building.name}
-            </option>
-          ))}
-        </select>
-
-        {buildings.status === 'error' && (
-          <p className="mt-1.5 text-xs text-text-muted">You can skip this and still post.</p>
-        )}
-
-        {form.buildingId && (
-          <div className="mt-3 grid grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="field-floor" className="text-xs font-semibold text-ink-teal">
-                Floor <span className="font-normal text-text-muted">(optional)</span>
-              </label>
-              <input
-                id="field-floor"
-                type="text"
-                value={form.floor}
-                onChange={(event) => update('floor', event.target.value)}
-                maxLength={LIMITS.floorMax}
-                placeholder="2"
-                autoComplete="off"
-                className={`${inputClass} mt-1 ${errors.floor ? 'border-[#D55E00]' : 'border-[#e7e1d3]'}`}
-              />
-              <FieldError id="error-floor" message={errors.floor} />
-            </div>
-            <div>
-              <label htmlFor="field-room" className="text-xs font-semibold text-ink-teal">
-                Room <span className="font-normal text-text-muted">(optional)</span>
-              </label>
-              <input
-                id="field-room"
-                type="text"
-                value={form.room}
-                onChange={(event) => update('room', event.target.value)}
-                maxLength={LIMITS.roomMax}
-                placeholder="204"
-                autoComplete="off"
-                className={`${inputClass} mt-1 ${errors.room ? 'border-[#D55E00]' : 'border-[#e7e1d3]'}`}
-              />
-              <FieldError id="error-room" message={errors.room} />
-            </div>
-          </div>
-        )}
-      </div>
+      <LocationPicker form={form} errors={errors} update={update} />
     </div>
   )
 }
