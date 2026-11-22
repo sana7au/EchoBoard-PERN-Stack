@@ -301,15 +301,21 @@ CREATE TABLE IF NOT EXISTS official_responses (
   CONSTRAINT responses_body_length_check CHECK (CHAR_LENGTH(body) BETWEEN 1 AND 2000)
 );
 
+-- event_key says which event a notification is about ('status:<history id>' or 'response:<response id>').
+-- Together with the recipient it is unique, so the same event never creates two notifications for one person.
 CREATE TABLE IF NOT EXISTS notifications (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   recipient_hash  TEXT         NOT NULL,
+  event_key       TEXT         NOT NULL,
   title           VARCHAR(150) NOT NULL,
   message         TEXT         NOT NULL,
   link            VARCHAR(200),
   is_read         BOOLEAN      NOT NULL DEFAULT FALSE,
-  created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+  created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  CONSTRAINT notifications_event_unique UNIQUE (recipient_hash, event_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created ON notifications (recipient_hash, created_at DESC);
 
 -- posts get their link to an issue (the column was created in H7 without a foreign key).
 -- cluster_checked_at says "the clustering step has looked at this post". The retry job only picks up posts

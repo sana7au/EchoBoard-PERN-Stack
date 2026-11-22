@@ -796,8 +796,8 @@ router.post('/:id/responses', adminGuards, async (req, res) => {
       details: { title: issue.title, excerpt: data.body.slice(0, 120) }
     })
 
-    // H28 adds the notifications for the people who said me too on this issue, right here, inside the same
-    // transaction:  await notifyIssueFollowers(client, issue.id, ...)
+    // No notification is written here. Each person's notifications are created when they ask for them
+    // (utils/notify.js), so no author hash is ever matched to an activity hash.
 
     await client.query('COMMIT')
 

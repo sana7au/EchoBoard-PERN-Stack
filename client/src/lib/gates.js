@@ -18,6 +18,7 @@ export const GATED_ACTIONS = {
   me_too: { label: 'Me too', minRole: 'student' },
   report_post: { label: 'Report a post', minRole: 'student' },
   vote_poll: { label: 'Vote in a poll', minRole: 'student' },
+  notifications: { label: 'View notifications', minRole: 'student' },
 
   // Staff actions
   create_poll: { label: 'Create a poll', minRole: 'moderator' },

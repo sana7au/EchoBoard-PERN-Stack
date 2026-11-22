@@ -10,12 +10,14 @@ import CreatePoll from './pages/CreatePoll.jsx'
 import CampusMap from './pages/CampusMap.jsx'
 import BuildingList from './pages/BuildingList.jsx'
 import NearMe from './pages/NearMe.jsx'
+import Notifications from './pages/Notifications.jsx'
 import Moderation from './pages/staff/Moderation.jsx'
 import AppLayout from './components/AppLayout.jsx'
 import StaffLayout from './components/StaffLayout.jsx'
 import AuthGateModal from './components/AuthGateModal.jsx'
 import PlaceholderPage from './components/PlaceholderPage.jsx'
 import { ALL_PAGES } from './lib/menu.js'
+
 
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
@@ -30,6 +32,7 @@ const REAL_PAGES = new Set([
   '/map',
   '/map/buildings',
   '/map/near-me',
+  '/notifications',
   '/staff/moderation'
 ])
 
@@ -68,6 +71,7 @@ export default function App() {
           <Route path="/map" element={<CampusMap />} />
           <Route path="/map/buildings" element={<BuildingList />} />
           <Route path="/map/near-me" element={<NearMe />} />
+          <Route path="/notifications" element={<Notifications />} />
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
           {/* Staff Console: one layout checks the role for every page inside it */}

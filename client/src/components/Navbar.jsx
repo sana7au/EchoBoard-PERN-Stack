@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Bell, LogOut, Menu as MenuIcon, Search, ShieldCheck, User as UserIcon } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
+import { useNotifications } from '../context/NotificationsContext.jsx'
 import { ROLE_LABELS } from '../lib/gates.js'
 import { getMenus } from '../lib/menu.js'
 import MegaMenu from './MegaMenu.jsx'
@@ -111,7 +112,7 @@ export default function Navbar({ transparentAtTop = false }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
 
   const menus = getMenus(user)
-  const unreadCount = 0 // the real unread number is wired in H28 (notifications)
+  const { unreadCount } = useNotifications()
   const homeActive = location.pathname === '/home'
 
   useEffect(() => {
@@ -189,7 +190,7 @@ export default function Navbar({ transparentAtTop = false }) {
                       <Bell size={20} aria-hidden="true" />
                       {unreadCount > 0 && (
                         <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D55E00] px-1 text-[10px] font-bold text-white">
-                          {unreadCount}
+                        {unreadCount > 99 ? '99+' : unreadCount}
                         </span>
                       )}
                     </Link>

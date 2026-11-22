@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { ChevronDown, LogOut, X } from 'lucide-react'
+import { Bell, ChevronDown, LogOut, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
+import { useNotifications } from '../context/NotificationsContext.jsx'
 import { ROLE_LABELS, gateStatus } from '../lib/gates.js'
 import { useFocusTrap } from '../lib/useFocusTrap.js'
 import { MenuItemBody } from './MegaMenu.jsx'
@@ -11,6 +12,7 @@ const itemClass =
 
 export default function MobileDrawer({ menus, onClose }) {
   const { user, openGate, signOut, requireAction } = useAuth()
+  const { unreadCount } = useNotifications()
   const navigate = useNavigate()
   const panelRef = useRef(null)
   const [expanded, setExpanded] = useState(null)
@@ -131,7 +133,24 @@ export default function MobileDrawer({ menus, onClose }) {
                   Verify a university email
                 </button>
               )}
-
+              {user.role !== 'guest' && (
+                <Link
+                  to="/notifications"
+                  onClick={onClose}
+                  className="flex w-full items-center justify-between rounded-full border-2 border-deep-teal bg-white px-4 py-2.5 text-sm font-semibold text-deep-teal hover:bg-mist"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Bell size={16} aria-hidden="true" />
+                    Notifications
+                  </span>
+                  {unreadCount > 0 && (
+                    <span className="rounded-full bg-[#D55E00] px-2 py-0.5 text-[11px] font-bold leading-none text-white">
+                      {unreadCount > 99 ? '99+' : unreadCount}
+                      <span className="sr-only"> unread</span>
+                    </span>
+                  )}
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={() => {
