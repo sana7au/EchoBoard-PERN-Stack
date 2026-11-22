@@ -6,6 +6,7 @@ import { requireAuth, requireStaff } from '../middleware/auth.js'
 import { authorHash } from '../utils/hmac.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
+import { queueClustering } from '../utils/clusterPost.js'
 
 const router = Router()
 
@@ -266,12 +267,15 @@ async function withLockedPost(postId, staffUser, work) {
 router.post('/posts/:id/approve', async (req, res) => {
   assertPostId(req.params.id)
 
+  // Set inside the transaction, used after it has committed
+  let publishedNow = false
+
   const result = await withLockedPost(req.params.id, req.user, async (client, post) => {
     const wasHeld = post.status === 'held'
 
     if (wasHeld) {
       await client.query(`UPDATE posts SET status = 'published' WHERE id = $1`, [post.id])
-      // H25 will start the clustering step for the newly published post here
+      publishedNow = true
     }
 
     const dismissed = await client.query(
@@ -297,6 +301,9 @@ router.post('/posts/:id/approve', async (req, res) => {
       status: 'published'
     }
   })
+
+  // The post is saved and visible now, so grouping it into an issue can start. It never blocks the answer.
+  if (publishedNow) queueClustering(req.params.id)
 
   return res.json({ ...result, id: req.params.id })
 })

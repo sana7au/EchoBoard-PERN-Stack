@@ -52,7 +52,7 @@ export default function CampusMap() {
 
   // Filter changes replace the history entry, so Back does not step through every click
   const changeFilters = (changes) => setParams(changes, true)
-  const clearFilters = () => setParams({ category: '', sentiment: '', from: '', to: '' }, true)
+  const clearFilters = () => setParams({ category: '', sentiment: '', status: '', from: '', to: '' }, true)
 
   // Selecting a building adds a history entry, so Back closes the panel
   const selectBuilding = (id) => setParams({ building: id })

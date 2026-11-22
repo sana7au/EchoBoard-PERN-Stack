@@ -1,6 +1,6 @@
 import { Eraser, SlidersHorizontal } from 'lucide-react'
 import { CATEGORIES, SENTIMENTS } from '../lib/feed.js'
-import { countActive, daysAgoDate, toLocalDate } from '../lib/mapFilters.js'
+import { STATUS_OPTIONS, countActive, daysAgoDate, toLocalDate } from '../lib/mapFilters.js'
 
 const selectClass =
   'h-11 w-full rounded-xl border border-[#e7e1d3] bg-white px-3 text-sm text-text-main focus:border-deep-teal focus:outline-2 focus:outline-bright-teal disabled:cursor-not-allowed disabled:bg-off-white disabled:text-text-muted'
@@ -112,16 +112,24 @@ export default function MapFilters({ filters, onChange, onClear }) {
           </select>
         </div>
 
-        <div>
+             <div>
           <label htmlFor="map-status" className={labelClass}>
             Issue status
           </label>
-          <select id="map-status" disabled aria-describedby="map-status-note" className={selectClass}>
-            <option>All statuses</option>
+          <select
+            id="map-status"
+            value={filters.status}
+            onChange={(event) => onChange({ status: event.target.value })}
+            className={selectClass}
+          >
+            <option value="">All statuses</option>
+            {STATUS_OPTIONS.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
           </select>
-          <p id="map-status-note" className="mt-1 text-xs text-text-muted">
-            Turns on when posts are grouped into issues.
-          </p>
+          <p className="mt-1 text-xs text-text-muted">Only feedback that belongs to an issue with this status.</p>
         </div>
       </div>
 

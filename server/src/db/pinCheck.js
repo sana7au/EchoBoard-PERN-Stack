@@ -84,10 +84,10 @@ async function run() {
     for (const part of pattern.mix) {
       // One statement adds all the posts of one kind for this building. Published, so they show at once.
       // The category cycles through all five values and created_at goes back up to 39 days.
-      await pool.query(
+        await pool.query(
         `INSERT INTO posts
            (author_hash, category, target, rating, content, sentiment_label, sentiment_score, status,
-            building_id, editable_until, created_at)
+            building_id, editable_until, cluster_checked_at, created_at)
          SELECT $1::text || '-' || g::text,
                 (ARRAY['facility', 'course', 'event', 'faculty', 'other'])[1 + (g % 5)],
                 $2::text,
@@ -97,6 +97,7 @@ async function run() {
                 $6::double precision,
                 'published',
                 $7::uuid,
+                NOW(),
                 NOW(),
                 NOW() - (INTERVAL '1 day' * ((g * 7) % 40))
          FROM generate_series(1, $8::int) AS g`,

@@ -6,6 +6,7 @@ import { AppError } from '../middleware/errors.js'
 
 export const MAP_CATEGORIES = ['course', 'facility', 'event', 'faculty', 'other']
 export const MAP_SENTIMENTS = ['positive', 'neutral', 'negative']
+export const MAP_STATUSES = ['open', 'acknowledged', 'in_progress', 'resolved']
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
@@ -30,10 +31,11 @@ function readDate(query, field) {
   return text
 }
 
-// Empty values mean "not set". Returns { category, sentiment, from, to } with null for anything not set.
+// Empty values mean "not set". Returns { category, sentiment, status, from, to } with null for anything not set.
 export function parseMapFilters(query) {
   const category = readText(query, 'category')
   const sentiment = readText(query, 'sentiment')
+  const status = readText(query, 'status')
 
   if (category && !MAP_CATEGORIES.includes(category)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'category must be course, facility, event, faculty or other.', {
@@ -47,6 +49,12 @@ export function parseMapFilters(query) {
     })
   }
 
+  if (status && !MAP_STATUSES.includes(status)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'status must be open, acknowledged, in_progress or resolved.', {
+      field: 'status'
+    })
+  }
+
   const from = readDate(query, 'from')
   const to = readDate(query, 'to')
 
@@ -55,21 +63,20 @@ export function parseMapFilters(query) {
     throw new AppError(400, 'VALIDATION_ERROR', 'from must not be later than to.', { field: 'from' })
   }
 
-  return { category: category || null, sentiment: sentiment || null, from, to }
+  return { category: category || null, sentiment: sentiment || null, status: status || null, from, to }
 }
 
 export function hasMapFilters(filters) {
-  return Boolean(filters.category || filters.sentiment || filters.from || filters.to)
+  return Boolean(filters.category || filters.sentiment || filters.status || filters.from || filters.to)
 }
 
 // The SQL conditions for posts that use the alias p, each one starting with AND.
 // firstParam is the number of the first $ placeholder this clause may use.
 // Returns { clause, params }: add params to the query values, right after the ones before firstParam.
 //
+// status keeps only posts that belong to an issue with that status (posts in no issue are left out).
 // Dates follow the time zone of the database server: "from" starts at midnight of that day and "to" includes
 // the whole of that day.
-//
-// H25 adds the issue status filter here, once posts belong to issues (clusters).
 export function postFilterClause(filters, firstParam) {
   const params = []
 
@@ -82,6 +89,9 @@ export function postFilterClause(filters, firstParam) {
 
   if (filters.category) clause += ` AND p.category = ${add(filters.category)}`
   if (filters.sentiment) clause += ` AND p.sentiment_label = ${add(filters.sentiment)}`
+  if (filters.status) {
+    clause += ` AND p.cluster_id IN (SELECT c.id FROM clusters c WHERE c.status = ${add(filters.status)})`
+  }
   if (filters.from) clause += ` AND p.created_at >= ${add(filters.from)}::date`
   if (filters.to) clause += ` AND p.created_at < (${add(filters.to)}::date + 1)`
 

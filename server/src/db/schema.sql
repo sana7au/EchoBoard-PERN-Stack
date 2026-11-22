@@ -244,3 +244,85 @@ CREATE INDEX IF NOT EXISTS idx_post_reports_open ON post_reports (post_id) WHERE
 
 -- Map (H20): the visible-bounds request filters buildings by a latitude and longitude box
 CREATE INDEX IF NOT EXISTS idx_buildings_location ON buildings (latitude, longitude);
+
+
+-- ---------------------------------------------------------------
+-- Group C: Issues and accountability (H25)
+-- clusters: one row per issue (similar posts grouped together).
+--   target is the target of the first post, used to find candidates. building_id and department_id come
+--   from the first post that has them. report_count and avg_sentiment are recalculated from the posts.
+-- cluster_votes: one me-too per person per issue (primary key). Stored by activity hash, never by user id.
+-- cluster_status_history: feeds the accountability timeline. The first row has old_status NULL.
+-- official_responses: public replies from an admin.
+-- notifications: addressed by activity hash, not by user id.
+-- ---------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS clusters (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title              VARCHAR(150) NOT NULL,
+  category           VARCHAR(20)  NOT NULL,
+  target             VARCHAR(100) NOT NULL,
+  status             VARCHAR(15)  NOT NULL DEFAULT 'open',
+  department_id      UUID REFERENCES departments(id) ON DELETE SET NULL,
+  building_id        UUID REFERENCES buildings(id) ON DELETE SET NULL,
+  report_count       INTEGER      NOT NULL DEFAULT 0,
+  avg_sentiment      DOUBLE PRECISION NOT NULL DEFAULT 0,
+  first_reported_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  CONSTRAINT clusters_category_check CHECK (category IN ('course', 'facility', 'event', 'faculty', 'other')),
+  CONSTRAINT clusters_status_check CHECK (status IN ('open', 'acknowledged', 'in_progress', 'resolved')),
+  CONSTRAINT clusters_report_count_check CHECK (report_count >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS cluster_votes (
+  cluster_id     UUID        NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+  activity_hash  TEXT        NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (cluster_id, activity_hash)
+);
+
+CREATE TABLE IF NOT EXISTS cluster_status_history (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  cluster_id  UUID        NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+  old_status  VARCHAR(15),
+  new_status  VARCHAR(15) NOT NULL,
+  note        TEXT,
+  changed_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+  changed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT history_old_status_check CHECK (old_status IS NULL OR old_status IN ('open', 'acknowledged', 'in_progress', 'resolved')),
+  CONSTRAINT history_new_status_check CHECK (new_status IN ('open', 'acknowledged', 'in_progress', 'resolved'))
+);
+
+CREATE TABLE IF NOT EXISTS official_responses (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  cluster_id  UUID        NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+  admin_id    UUID REFERENCES users(id) ON DELETE SET NULL,
+  body        TEXT        NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT responses_body_length_check CHECK (CHAR_LENGTH(body) BETWEEN 1 AND 2000)
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  recipient_hash  TEXT         NOT NULL,
+  title           VARCHAR(150) NOT NULL,
+  message         TEXT         NOT NULL,
+  link            VARCHAR(200),
+  is_read         BOOLEAN      NOT NULL DEFAULT FALSE,
+  created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+-- posts get their link to an issue (the column was created in H7 without a foreign key).
+-- cluster_checked_at says "the clustering step has looked at this post". The retry job only picks up posts
+-- where it is still NULL, so a post that was checked and has no match is not checked again every 10 minutes.
+ALTER TABLE posts ADD CONSTRAINT posts_cluster_fk FOREIGN KEY (cluster_id) REFERENCES clusters(id) ON DELETE SET NULL;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS cluster_checked_at TIMESTAMPTZ;
+
+-- Indexes (plan Section 7.4)
+CREATE INDEX IF NOT EXISTS idx_clusters_status_updated ON clusters (status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_clusters_building ON clusters (building_id);
+CREATE INDEX IF NOT EXISTS idx_clusters_target ON clusters (LOWER(target));
+CREATE INDEX IF NOT EXISTS idx_history_cluster ON cluster_status_history (cluster_id, changed_at);
+CREATE INDEX IF NOT EXISTS idx_responses_cluster ON official_responses (cluster_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications (recipient_hash, is_read);
+CREATE INDEX IF NOT EXISTS idx_posts_unchecked ON posts (created_at)
+  WHERE status = 'published' AND cluster_id IS NULL AND cluster_checked_at IS NULL;

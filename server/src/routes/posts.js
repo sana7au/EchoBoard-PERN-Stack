@@ -6,6 +6,7 @@ import { AppError } from '../middleware/errors.js'
 import { attachViewer, checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { cleanText, findBannedWords, maskPersonalDetails } from '../utils/mask.js'
 import { scorePost } from '../utils/sentiment.js'
+import { queueClustering } from '../utils/clusterPost.js'
 
 const router = Router()
 
@@ -675,7 +676,11 @@ router.post('/', guards, async (req, res) => {
   } finally {
     client.release()
   }
-
+  
+    // The post is saved. Grouping it into an issue runs in the background (FR10).
+  // It never blocks the answer, and if it fails the post stays unclustered and the retry job tries again.
+  if (!isHeld) queueClustering(post.id) 
+    
   const wasMasked = maskedContent.masked || maskedTarget.masked
 
   let message = 'Your post is live.'

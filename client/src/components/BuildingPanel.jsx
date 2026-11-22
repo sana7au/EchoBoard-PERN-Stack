@@ -27,7 +27,7 @@ export default function BuildingPanel({ buildingId, nameHint, filters, onClose }
 
   const labels = describeFilters(filters)
   const filtered = countActive(filters) > 0
-  const datesOn = Boolean(filters.from || filters.to)
+  const datesOn = Boolean(filters.from || filters.to || filters.status)
 
   const building = data ? data.building : null
   const stats = building ? building.stats : null
@@ -160,12 +160,16 @@ export default function BuildingPanel({ buildingId, nameHint, filters, onClose }
               </dd>
             </div>
 
-            <div className="rounded-xl border border-dashed border-[#d8d2c3] p-3">
-              <dt className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-text-muted">
+              <div className="rounded-xl bg-mist p-3">
+               <dt className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-text-muted">
                 <Clock size={13} aria-hidden="true" />
                 Open and resolved issues
               </dt>
-              <dd className="mt-1 text-sm text-text-muted">Shown here once similar posts are grouped into issues.</dd>
+              <dd className="mt-1 text-sm text-text-main">
+                <span className="font-semibold tabular-nums text-ink-teal">{data.issues ? data.issues.open : 0}</span> open
+                <span className="text-text-muted"> · </span>
+                <span className="font-semibold tabular-nums text-ink-teal">{data.issues ? data.issues.resolved : 0}</span> resolved
+              </dd>
             </div>
           </dl>
 
@@ -204,7 +208,7 @@ export default function BuildingPanel({ buildingId, nameHint, filters, onClose }
               See these in the feed
             </Link>
             {datesOn && (
-              <p className="mt-2 text-xs text-text-muted">The feed has no date filter, so it can show more posts than this panel.</p>
+              <p className="mt-2 text-xs text-text-muted">The feed has no date or status filter, so it can show more posts than this panel.</p>
             )}
           </div>
         </div>

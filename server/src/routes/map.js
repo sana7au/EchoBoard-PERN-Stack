@@ -169,7 +169,7 @@ router.get('/buildings/:id/summary', async (req, res) => {
   // $1 is the building id, the filter values start at $2
   const { clause, params } = postFilterClause(filters, 2)
 
-  const [building, complaint, category, recent] = await Promise.all([
+  const [building, complaint, category, recent, issues] = await Promise.all([
     pool.query(`${buildingSelect(clause)} WHERE b.id = $1`, [id, ...params]),
     pool.query(
       `SELECT MIN(p.target) AS target, COUNT(*)::int AS reports
@@ -198,6 +198,14 @@ router.get('/buildings/:id/summary', async (req, res) => {
        ORDER BY p.created_at DESC, p.id DESC
        LIMIT ${RECENT_LIMIT}`,
       [id, ...params]
+    ),
+    // Issues of this building. These counts are not narrowed by the filters: they are the building's issues.
+    pool.query(
+      `SELECT COUNT(*) FILTER (WHERE status <> 'resolved')::int AS open,
+              COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved
+       FROM clusters
+       WHERE building_id = $1`,
+      [id]
     )
   ])
 
@@ -210,6 +218,7 @@ router.get('/buildings/:id/summary', async (req, res) => {
     filters,
     topComplaint: complaint.rowCount > 0 ? { target: complaint.rows[0].target, reports: complaint.rows[0].reports } : null,
     topCategory: category.rowCount > 0 ? { category: category.rows[0].category, posts: category.rows[0].posts } : null,
+    issues: { open: issues.rows[0].open, resolved: issues.rows[0].resolved },
     recent: recent.rows.map((row) => ({
       id: row.id,
       target: row.target,
