@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Building2, CircleAlert, Eraser, LoaderCircle, MapPin, RotateCcw } from 'lucide-react'
+import { Building2, CircleAlert, Eraser, LoaderCircle, LocateFixed, MapPin, RotateCcw } from 'lucide-react'
 import { useBuildingList } from '../lib/useBuildingList.js'
 import { useMapPins } from '../lib/useMapPins.js'
 import { useMediaQuery } from '../lib/useMediaQuery.js'
@@ -106,13 +106,23 @@ export default function CampusMap() {
           </p>
         </div>
 
-        <Link
-          to="/map/buildings"
-          className="inline-flex h-11 items-center gap-2 rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
-        >
-          <Building2 size={16} aria-hidden="true" />
-          Building list
-        </Link>
+               <div className="flex flex-wrap items-center gap-3">
+          <Link
+            to="/map/near-me"
+            className="inline-flex h-11 items-center gap-2 rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
+          >
+            <LocateFixed size={16} aria-hidden="true" />
+            Issues near me
+          </Link>
+
+          <Link
+            to="/map/buildings"
+            className="inline-flex h-11 items-center gap-2 rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
+          >
+            <Building2 size={16} aria-hidden="true" />
+            Building list
+          </Link>
+        </div>
       </header>
 
       <div className="mt-6">

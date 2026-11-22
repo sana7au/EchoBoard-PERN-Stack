@@ -34,3 +34,12 @@ export function nearestBuilding(lat, lng, buildings, maxMeters = Infinity) {
 
   return best && best.meters <= maxMeters ? best : null
 }
+
+// "85 m" under a kilometer (rounded to 5 m), "1.4 km" above it
+export function formatDistance(meters) {
+  if (!Number.isFinite(meters)) return ''
+
+  if (meters < 1000) return `${Math.round(meters / 5) * 5} m`
+
+  return `${(meters / 1000).toFixed(1)} km`
+}

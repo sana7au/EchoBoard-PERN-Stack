@@ -9,6 +9,7 @@ import PollDetail from './pages/PollDetail.jsx'
 import CreatePoll from './pages/CreatePoll.jsx'
 import CampusMap from './pages/CampusMap.jsx'
 import BuildingList from './pages/BuildingList.jsx'
+import NearMe from './pages/NearMe.jsx'
 import Moderation from './pages/staff/Moderation.jsx'
 import AppLayout from './components/AppLayout.jsx'
 import StaffLayout from './components/StaffLayout.jsx'
@@ -28,6 +29,7 @@ const REAL_PAGES = new Set([
   '/polls/new',
   '/map',
   '/map/buildings',
+  '/map/near-me',
   '/staff/moderation'
 ])
 
@@ -65,6 +67,7 @@ export default function App() {
           <Route path="/polls/:id" element={<PollDetail />} />
           <Route path="/map" element={<CampusMap />} />
           <Route path="/map/buildings" element={<BuildingList />} />
+          <Route path="/map/near-me" element={<NearMe />} />
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
           {/* Staff Console: one layout checks the role for every page inside it */}
