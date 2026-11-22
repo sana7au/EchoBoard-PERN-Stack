@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import pool from '../db/pool.js'
 import { AppError } from '../middleware/errors.js'
-import { attachViewer, checkNotBanned, requireAuth, requireStaff, requireStudent } from '../middleware/auth.js'
+import { attachViewer, checkNotBanned, requireAdmin, requireAuth, requireStaff, requireStudent } from '../middleware/auth.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
 import { makeTitle, topKeywords } from '../utils/cluster.js'
@@ -17,6 +17,9 @@ const staffGuards = [requireAuth, requireStaff]
 // checkNotBanned also sets req.activityHash (never sent to the client).
 const voterGuards = [requireAuth, requireStudent, checkNotBanned]
 
+// Changing a status and posting an official response are for admins only
+const adminGuards = [requireAuth, requireAdmin]
+
 // ---------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------
@@ -24,6 +27,27 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const CATEGORIES = ['course', 'facility', 'event', 'faculty', 'other']
 const LIST_STATUSES = ['all', 'active', 'open', 'acknowledged', 'in_progress', 'resolved']
 const SORTS = ['recent', 'supported', 'reports']
+
+const STATUS_VALUES = ['open', 'acknowledged', 'in_progress', 'resolved']
+
+const STATUS_LABELS = {
+  open: 'Open',
+  acknowledged: 'Acknowledged',
+  in_progress: 'In progress',
+  resolved: 'Resolved'
+}
+
+// The status workflow (FR15). An issue can never skip Acknowledged on the way forward, because the response time
+// of the accountability timeline is measured to the first Acknowledged history row.
+// A resolved issue can only be reopened, and a reopen needs a reason.
+const TRANSITIONS = {
+  open: ['acknowledged'],
+  acknowledged: ['in_progress', 'resolved'],
+  in_progress: ['acknowledged', 'resolved'],
+  resolved: ['open']
+}
+
+const REASON_MIN = 3
 
 // The same thresholds as the sentiment module and the map
 const POSITIVE_AT = 0.2
@@ -50,7 +74,17 @@ const mergeSchema = z.object({
 
 const splitSchema = z.object({
   postIds: z.array(uuidField).min(1).max(100),
+  note: z.string().max(200).optional() 
+
+})
+
+const statusSchema = z.object({
+  status: z.enum(STATUS_VALUES),
   note: z.string().max(200).optional()
+})
+
+const responseSchema = z.object({
+  body: z.string().min(1).max(2000)
 })
 
 const FIELD_MESSAGES = {
@@ -66,8 +100,14 @@ const FIELD_MESSAGES = {
   note: 'The note must be 200 characters or fewer.'
 }
 
+const BODY_MESSAGES = {
+  status: 'Status must be open, acknowledged, in_progress or resolved.',
+  note: 'The note must be 200 characters or fewer.',
+  body: 'The response must be 1 to 2000 characters.'
+}
+
 // Validates with zod and turns the first problem into the standard error shape
-function validate(schema, raw) {
+function validate(schema, raw, messages = FIELD_MESSAGES) {
   const result = schema.safeParse(raw)
 
   if (!result.success) {
@@ -76,7 +116,7 @@ function validate(schema, raw) {
     throw new AppError(
       400,
       'VALIDATION_ERROR',
-      FIELD_MESSAGES[field] || issue.message || 'Invalid request.',
+      messages[field] || issue.message || 'Invalid request.',
       field ? { field } : {}
     )
   }
@@ -96,19 +136,15 @@ function parseListQuery(query) {
   return validate(listSchema, raw)
 }
 
-// Strips HTML from the note, then validates. Fields that are not in the schema are ignored.
-function parseBody(schema, body) {
+// Strips HTML from the text fields, then validates. Fields that are not in the schema are ignored.
+function parseBody(schema, body, messages = FIELD_MESSAGES) {
   const raw = { ...(body && typeof body === 'object' ? body : {}) }
 
-  if (typeof raw.note === 'string') raw.note = cleanText(raw.note)
-
-  return validate(schema, raw)
-}
-
-function assertIssueId(id) {
-  if (!UUID_PATTERN.test(id)) {
-    throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
+  for (const key of ['note', 'body']) {
+    if (typeof raw[key] === 'string') raw[key] = cleanText(raw[key])
   }
+
+  return validate(schema, raw, messages)
 }
 
 // ---------------------------------------------------------------
@@ -176,6 +212,8 @@ function formatIssue(row) {
     category: row.category,
     target: row.target,
     status: row.status,
+    // The statuses an admin can move this issue to (the stepper and the admin buttons use it)
+    nextStatuses: TRANSITIONS[row.status] || [],
     building: row.building_id ? { id: row.building_id, name: row.building_name } : null,
     department: row.department_id ? { id: row.department_id, name: row.department_name } : null,
     stats: {
@@ -592,6 +630,187 @@ router.post('/:id/split', staffGuards, async (req, res) => {
     message: `Issue split. ${result.movedPosts} ${result.movedPosts === 1 ? 'post' : 'posts'} moved to a new issue.`,
     ...result
   })
+})
+
+// ---------------------------------------------------------------
+// PATCH /api/issues/:id/status   body: { status, note? }   (admin only, FR15)
+// Moves the issue along the workflow. All of it happens in ONE transaction, so it is saved completely or not at all:
+//   1. the new status
+//   2. a status history row (old status, new status, note, who, when)  -> the accountability timeline
+//   3. an audit row
+// The row is locked first, and the status is read again AFTER the lock, so two admins pressing a button at the same
+// moment cannot both succeed: the second one finds the new status and is refused.
+// ---------------------------------------------------------------
+router.patch('/:id/status', adminGuards, async (req, res) => {
+  assertIssueId(req.params.id)
+
+  const data = parseBody(statusSchema, req.body, BODY_MESSAGES)
+  const note = data.note || ''
+
+  const client = await pool.connect()
+  let result
+
+  try {
+    await beginIssueWork(client)
+
+    const found = await client.query('SELECT id, title, status FROM clusters WHERE id = $1 FOR UPDATE', [req.params.id])
+
+    // An issue with no published post left is hidden everywhere, so it cannot be changed either
+    const visible =
+      found.rowCount > 0 &&
+      (
+        await client.query(
+          `SELECT 1 FROM posts WHERE cluster_id = $1 AND status = 'published' LIMIT 1`,
+          [req.params.id]
+        )
+      ).rowCount > 0
+
+    if (!visible) {
+      throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
+    }
+
+    const issue = found.rows[0]
+    const allowed = TRANSITIONS[issue.status] || []
+
+    if (!allowed.includes(data.status)) {
+      throw new AppError(
+        409,
+        'INVALID_TRANSITION',
+        `An issue that is ${STATUS_LABELS[issue.status].toLowerCase()} can only move to: ${allowed
+          .map((value) => STATUS_LABELS[value])
+          .join(', ')}.`,
+        { currentStatus: issue.status, allowed }
+      )
+    }
+
+    // Reopening a resolved issue is a serious step, so a reason is required
+    if (data.status === 'open' && note.length < REASON_MIN) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        `Give a reason of at least ${REASON_MIN} characters to reopen an issue.`,
+        { field: 'note' }
+      )
+    }
+
+    await client.query('UPDATE clusters SET status = $2, updated_at = NOW() WHERE id = $1', [issue.id, data.status])
+
+    const history = await client.query(
+      `INSERT INTO cluster_status_history (cluster_id, old_status, new_status, note, changed_by)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, old_status, new_status, note, changed_at`,
+      [issue.id, issue.status, data.status, note || null, req.user.id]
+    )
+
+    await writeAudit(client, {
+      actorId: req.user.id,
+      action: 'change_issue_status',
+      entityType: 'issue',
+      entityId: issue.id,
+      details: { title: issue.title, from: issue.status, to: data.status, note }
+    })
+
+    // H28 adds the notifications for the people who said me too on this issue, right here, inside the same
+    // transaction:  await notifyIssueFollowers(client, issue.id, ...)
+
+    await client.query('COMMIT')
+
+    const row = history.rows[0]
+
+    result = {
+      issueId: issue.id,
+      previousStatus: issue.status,
+      status: data.status,
+      nextStatuses: TRANSITIONS[data.status] || [],
+      historyEntry: {
+        id: row.id,
+        oldStatus: row.old_status,
+        newStatus: row.new_status,
+        note: row.note,
+        changedAt: row.changed_at,
+        byStaff: true
+      }
+    }
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+
+  return res.json({ message: `Status changed to ${STATUS_LABELS[result.status].toLowerCase()}.`, ...result })
+})
+
+// ---------------------------------------------------------------
+// POST /api/issues/:id/responses   body: { body }   (admin only, FR14)
+// A public official response. It is saved, the issue counts as active again (updated_at), and an audit row is
+// written, all in one transaction. The admin is never named in the answer: the page only shows "Official response".
+// A response is allowed on any status, so a resolved issue can get a closing message too.
+// ---------------------------------------------------------------
+router.post('/:id/responses', adminGuards, async (req, res) => {
+  assertIssueId(req.params.id)
+
+  const data = parseBody(responseSchema, req.body, BODY_MESSAGES)
+
+  if (data.body.length === 0) {
+    throw new AppError(400, 'VALIDATION_ERROR', BODY_MESSAGES.body, { field: 'body' })
+  }
+
+  const client = await pool.connect()
+  let response
+
+  try {
+    await client.query('BEGIN')
+
+    const found = await client.query('SELECT id, title FROM clusters WHERE id = $1 FOR UPDATE', [req.params.id])
+
+    const visible =
+      found.rowCount > 0 &&
+      (
+        await client.query(
+          `SELECT 1 FROM posts WHERE cluster_id = $1 AND status = 'published' LIMIT 1`,
+          [req.params.id]
+        )
+      ).rowCount > 0
+
+    if (!visible) {
+      throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
+    }
+
+    const issue = found.rows[0]
+
+    const inserted = await client.query(
+      `INSERT INTO official_responses (cluster_id, admin_id, body)
+       VALUES ($1, $2, $3)
+       RETURNING id, body, created_at`,
+      [issue.id, req.user.id, data.body]
+    )
+
+    await client.query('UPDATE clusters SET updated_at = NOW() WHERE id = $1', [issue.id])
+
+    await writeAudit(client, {
+      actorId: req.user.id,
+      action: 'post_response',
+      entityType: 'issue',
+      entityId: issue.id,
+      details: { title: issue.title, excerpt: data.body.slice(0, 120) }
+    })
+
+    // H28 adds the notifications for the people who said me too on this issue, right here, inside the same
+    // transaction:  await notifyIssueFollowers(client, issue.id, ...)
+
+    await client.query('COMMIT')
+
+    const row = inserted.rows[0]
+    response = { id: row.id, body: row.body, createdAt: row.created_at }
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+
+  return res.status(201).json({ message: 'Official response posted.', response })
 })
 
 export default router
