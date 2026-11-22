@@ -62,6 +62,21 @@ export async function refreshClusterStats(db, clusterId) {
   )
 }
 
+// Recalculates the issues that the given posts belong to. Used when a post is edited, deleted, rejected or moved,
+// so the stored numbers of an issue never drift away from its posts.
+export async function refreshClustersOfPosts(db, postIds) {
+  if (!Array.isArray(postIds) || postIds.length === 0) return
+
+  const found = await db.query(
+    'SELECT DISTINCT cluster_id FROM posts WHERE id = ANY($1::uuid[]) AND cluster_id IS NOT NULL',
+    [postIds]
+  )
+
+  for (const row of found.rows) {
+    await refreshClusterStats(db, row.cluster_id)
+  }
+}
+
 async function markChecked(db, postId) {
   await db.query('UPDATE posts SET cluster_checked_at = NOW() WHERE id = $1', [postId])
 }

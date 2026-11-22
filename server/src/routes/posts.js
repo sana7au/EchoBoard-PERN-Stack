@@ -6,7 +6,7 @@ import { AppError } from '../middleware/errors.js'
 import { attachViewer, checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { cleanText, findBannedWords, maskPersonalDetails } from '../utils/mask.js'
 import { scorePost } from '../utils/sentiment.js'
-import { queueClustering } from '../utils/clusterPost.js'
+import { queueClustering, refreshClustersOfPosts } from '../utils/clusterPost.js'
 
 const router = Router()
 
@@ -680,7 +680,7 @@ router.post('/', guards, async (req, res) => {
     // The post is saved. Grouping it into an issue runs in the background (FR10).
   // It never blocks the answer, and if it fails the post stays unclustered and the retry job tries again.
   if (!isHeld) queueClustering(post.id) 
-    
+
   const wasMasked = maskedContent.masked || maskedTarget.masked
 
   let message = 'Your post is live.'
@@ -785,6 +785,9 @@ router.patch('/:id', guards, async (req, res) => {
     )
   }
 
+   // An edit can change the sentiment, so the numbers of the issue this post belongs to are recalculated
+  await refreshClustersOfPosts(pool, [post.id])
+
   const wasMasked = Boolean((maskedContent && maskedContent.masked) || (maskedTarget && maskedTarget.masked))
 
   let message = 'Your post was updated.'
@@ -824,6 +827,9 @@ router.delete('/:id', guards, async (req, res) => {
       `You can only change a post within ${config.editWindowMinutes} minutes of posting.`
     )
   }
+
+  // The deleted post no longer counts in its issue
+  await refreshClustersOfPosts(pool, [post.id])
 
   return res.json({ message: 'Your post was deleted.' })
 })

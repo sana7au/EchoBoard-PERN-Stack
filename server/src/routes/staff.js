@@ -6,7 +6,7 @@ import { requireAuth, requireStaff } from '../middleware/auth.js'
 import { authorHash } from '../utils/hmac.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
-import { queueClustering } from '../utils/clusterPost.js'
+import { queueClustering, refreshClustersOfPosts } from '../utils/clusterPost.js'
 
 const router = Router()
 
@@ -325,6 +325,9 @@ router.post('/posts/:id/reject', async (req, res) => {
       [post.id]
     )
 
+     // A rejected post no longer counts in its issue
+    await refreshClustersOfPosts(client, [post.id])
+
     await writeAudit(client, {
       actorId: req.user.id,
       action: 'reject_post',
@@ -377,7 +380,10 @@ router.post('/posts/:id/ban', async (req, res) => {
     )
 
     const rejectedIds = rejected.rows.map((row) => row.id)
-
+    
+     // Rejected posts no longer count in their issues
+    await refreshClustersOfPosts(client, rejectedIds)
+    
     await client.query(
       `UPDATE post_reports SET status = 'actioned' WHERE status = 'open' AND post_id = ANY($1::uuid[])`,
       [rejectedIds]
