@@ -11,6 +11,8 @@ import CampusMap from './pages/CampusMap.jsx'
 import BuildingList from './pages/BuildingList.jsx'
 import NearMe from './pages/NearMe.jsx'
 import Notifications from './pages/Notifications.jsx'
+import Issues from './pages/Issues.jsx'
+import IssueDetail from './pages/IssueDetail.jsx'
 import Moderation from './pages/staff/Moderation.jsx'
 import AppLayout from './components/AppLayout.jsx'
 import StaffLayout from './components/StaffLayout.jsx'
@@ -33,6 +35,10 @@ const REAL_PAGES = new Set([
   '/map/buildings',
   '/map/near-me',
   '/notifications',
+  '/issues',
+  '/issues/in-progress',
+  '/issues/fixes',
+  '/issues/top',
   '/staff/moderation'
 ])
 
@@ -72,6 +78,11 @@ export default function App() {
           <Route path="/map/buildings" element={<BuildingList />} />
           <Route path="/map/near-me" element={<NearMe />} />
           <Route path="/notifications" element={<Notifications />} />
+          <Route path="/issues" element={<Issues />} />
+          <Route path="/issues/in-progress" element={<Issues />} />
+          <Route path="/issues/fixes" element={<Issues />} />
+          <Route path="/issues/top" element={<Issues />} />
+          <Route path="/issues/:id" element={<IssueDetail />} /> 
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
           {/* Staff Console: one layout checks the role for every page inside it */}
