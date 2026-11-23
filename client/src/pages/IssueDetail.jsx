@@ -1,6 +1,8 @@
-import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, CircleAlert, MapPin, MessageSquareText, Star } from 'lucide-react'
+import { useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, CircleAlert, MapPin, MessageSquareText, Scissors, Star } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
+import { useToast } from '../components/Toast.jsx'
 import { gateStatus } from '../lib/gates.js'
 import { CATEGORY_BY_VALUE, formatDateTime, timeAgo } from '../lib/feed.js'
 import { STATUS_HINTS, TREND_STYLES, formatDay } from '../lib/issues.js'
@@ -10,7 +12,9 @@ import StatusBadge from '../components/StatusBadge.jsx'
 import SentimentChip from '../components/SentimentChip.jsx'
 import IssueStepper from '../components/IssueStepper.jsx'
 import IssueMeToo from '../components/IssueMeToo.jsx'
+import IssueTimeline from '../components/IssueTimeline.jsx'
 import IssueAdminPanel from '../components/IssueAdminPanel.jsx'
+import SplitIssueModal from '../components/SplitIssueModal.jsx'
 import { Skeleton } from '../components/Skeleton.jsx'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -65,12 +69,15 @@ function Stars({ rating }) {
   )
 }
 
-// One issue: the header with its numbers, the progress stepper, the official responses and the posts inside it.
-// Built as one column, so it works at 360 px. The accountability timeline and the moderator tools come in H30.
+// One issue: the header with its numbers, the progress stepper, the accountability timeline, the official responses
+// and the posts inside it. Built as one column, so it works at 360 px.
+// Admins also get the admin controls. Moderators and admins can select posts and split them into a new issue.
 export default function IssueDetail() {
   const { id } = useParams()
   const issueId = UUID_PATTERN.test(id || '') ? id : ''
 
+  const navigate = useNavigate()
+  const toast = useToast()
   const { user, loading: authLoading } = useAuth()
 
   // The issue waits for the session check, so it loads once with the right viewer ("did I say me too?")
@@ -81,6 +88,14 @@ export default function IssueDetail() {
   })
 
   const meToo = useIssueMeToo(patchIssue)
+
+  // The posts a moderator ticked for a split, and whether the confirmation window is open
+  const [selected, setSelected] = useState([])
+  const [splitting, setSplitting] = useState(false)
+
+  const toggle = (postId) => {
+    setSelected((current) => (current.includes(postId) ? current.filter((value) => value !== postId) : [...current, postId]))
+  }
 
   // ---------------------------------------------------------------
   // Not found, loading
@@ -131,6 +146,18 @@ export default function IssueDetail() {
   const TrendIcon = trend.icon
 
   const isAdmin = gateStatus(user, 'manage_issue') === 'ok'
+  const isStaff = gateStatus(user, 'review_duplicates') === 'ok'
+
+  // Only ticked posts that are still on screen count. At least one post must stay in the original issue.
+  const chosen = selected.filter((postId) => posts.some((post) => post.id === postId))
+  const closed = issue.status === 'resolved'
+  const canSplit = !closed && chosen.length > 0 && chosen.length < postsTotal
+
+  const handleSplit = (result) => {
+    toast(result.message, 'success')
+    setSelected([])
+    navigate(`/issues/${result.issueId}`)
+  }
 
   const place = [issue.building ? issue.building.name : null, issue.department ? issue.department.name : null]
     .filter(Boolean)
@@ -209,6 +236,9 @@ export default function IssueDetail() {
           <p className="mt-4 text-sm text-text-muted">{STATUS_HINTS[issue.status]}</p>
         </section>
 
+        {/* The accountability timeline, with the response time and the resolution time */}
+        <IssueTimeline data={data} />
+
         {/* Admin controls (admins only) */}
         {isAdmin && <IssueAdminPanel issue={issue} onChanged={reload} />}
 
@@ -251,9 +281,59 @@ export default function IssueDetail() {
           </h2>
           <p className="mt-1 text-xs text-text-muted">Anonymous feedback from students. Nobody can see who wrote it.</p>
 
+          {/* Moderator tools: pick the posts that belong to a different problem */}
+          {isStaff && (
+            <div className="mt-4 rounded-xl bg-vanilla p-3 text-sm text-text-main">
+              <p className="font-semibold text-ink-teal">Moderator tools</p>
+              <p className="mt-1 text-xs">
+                {closed
+                  ? 'A resolved issue is closed, so it cannot be split.'
+                  : 'Tick the posts that belong to a different problem, then split them into a new issue. At least one post must stay here.'}
+              </p>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSplitting(true)}
+                  disabled={!canSplit}
+                  className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-deep-teal px-4 text-sm font-semibold text-white transition hover:bg-ink-teal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Scissors size={15} aria-hidden="true" />
+                  Split {chosen.length > 0 ? `${chosen.length} out` : 'selected posts'}
+                </button>
+
+                <Link
+                  to="/staff/moderation?tab=duplicates"
+                  className="inline-flex h-10 items-center rounded-full border-2 border-deep-teal bg-white px-4 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
+                >
+                  Find duplicates
+                </Link>
+              </div>
+
+              {chosen.length > 0 && chosen.length >= postsTotal && (
+                <p role="status" className="mt-2 text-xs text-[#a84300]">
+                  Leave at least one post in this issue.
+                </p>
+              )}
+            </div>
+          )}
+
           <ul className="mt-4 space-y-3">
             {posts.map((post) => (
               <li key={post.id} className="rounded-2xl border border-[#e7e1d3] bg-white p-4">
+                {isStaff && !closed && (
+                  <label className="mb-2 flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink-teal">
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(post.id)}
+                      onChange={() => toggle(post.id)}
+                      className="h-4 w-4 shrink-0 accent-deep-teal"
+                    />
+                    Select to split out
+                    <span className="sr-only"> this post about {post.target}</span>
+                  </label>
+                )}
+
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                   <Stars rating={post.rating} />
                   <SentimentChip sentiment={post.sentiment} />
@@ -286,6 +366,16 @@ export default function IssueDetail() {
           )}
         </section>
       </div>
+
+      {splitting && (
+        <SplitIssueModal
+          issue={issue}
+          postIds={chosen}
+          onClose={() => setSplitting(false)}
+          onDone={handleSplit}
+          onStale={reload}
+        />
+      )}
     </main>
   )
 }

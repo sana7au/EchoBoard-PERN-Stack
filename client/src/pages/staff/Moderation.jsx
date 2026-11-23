@@ -19,6 +19,7 @@ import { CATEGORY_BY_VALUE, formatDateTime, timeAgo } from '../../lib/feed.js'
 import { useStaffQueue } from '../../lib/useStaffQueue.js'
 import ModerationCard from '../../components/ModerationCard.jsx'
 import ModerationActionModal from '../../components/ModerationActionModal.jsx'
+import DuplicatesPanel from '../../components/DuplicatesPanel.jsx'
 import { FeedSkeleton } from '../../components/Skeleton.jsx'
 
 const TABS = [
@@ -227,16 +228,8 @@ export default function Moderation() {
 
         {/* The list keeps a minimum height, so switching tabs does not make the page jump */}
         <section aria-label={`${tabInfo.label} list`} className="mt-3 min-h-[50vh]">
-          {tab === 'duplicates' && (
-            <div className="lp-card flex flex-col items-center p-10 text-center">
-              <Layers size={32} aria-hidden="true" className="text-deep-teal" />
-              <h2 className="mt-3 font-heading text-xl font-bold text-ink-teal">Duplicate review comes with issues</h2>
-              <p className="mt-1 max-w-md text-sm text-text-muted">
-                When similar posts are grouped into issues, moderators will merge and split them here (hour H30).
-              </p>
-            </div>
-          )}
-
+        {tab === 'duplicates' && <DuplicatesPanel />}
+          
           {tab !== 'duplicates' && status === 'loading' && <FeedSkeleton count={3} />}
 
           {tab !== 'duplicates' && status === 'error' && (

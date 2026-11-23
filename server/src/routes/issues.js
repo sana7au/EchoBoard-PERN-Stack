@@ -26,7 +26,7 @@ const adminGuards = [requireAuth, requireAdmin]
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CATEGORIES = ['course', 'facility', 'event', 'faculty', 'other']
 const LIST_STATUSES = ['all', 'active', 'open', 'acknowledged', 'in_progress', 'resolved']
-const SORTS = ['recent', 'supported', 'reports']
+const SORTS = ['recent', 'supported', 'reports', 'resolved']
 
 const STATUS_VALUES = ['open', 'acknowledged', 'in_progress', 'resolved']
 
@@ -89,7 +89,7 @@ const responseSchema = z.object({
 
 const FIELD_MESSAGES = {
   status: 'Status must be all, active, open, acknowledged, in_progress or resolved.',
-  sort: 'Sort must be recent, supported or reports.',
+  sort: 'Sort must be recent, supported, reports or resolved.',
   category: 'Category must be course, facility, event, faculty or other.',
   buildingId: 'Choose a valid building.',
   limit: 'Limit must be a whole number from 1 to 50.',
@@ -161,6 +161,7 @@ const ISSUE_SELECT = `
          c.department_id, d.name AS department_name,
          s.reports, s.avg_sentiment, s.first_reported_at, s.last_reported_at, s.this_week, s.last_week,
          v.supporters, v.supported,
+         h.acknowledged_at, h.resolved_at,
          COUNT(*) OVER()::int AS total
   FROM clusters c
   LEFT JOIN buildings b ON b.id = c.building_id
@@ -182,12 +183,20 @@ const ISSUE_SELECT = `
            COALESCE(BOOL_OR(cv.activity_hash = $1::text), FALSE) AS supported
     FROM cluster_votes cv
     WHERE cv.cluster_id = c.id
-  ) v ON TRUE`
+  ) v ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT MIN(sh.changed_at) FILTER (WHERE sh.new_status = 'acknowledged') AS acknowledged_at,
+           MAX(sh.changed_at) FILTER (WHERE sh.new_status = 'resolved') AS resolved_at
+    FROM cluster_status_history sh
+    WHERE sh.cluster_id = c.id
+  ) h ON TRUE`
 
 const ORDER_BY = {
   recent: 's.last_reported_at DESC, c.id DESC',
   supported: 'v.supporters DESC, s.reports DESC, c.id DESC',
-  reports: 's.reports DESC, s.last_reported_at DESC, c.id DESC'
+  reports: 's.reports DESC, s.last_reported_at DESC, c.id DESC',
+  // The Wall of fixes: the newest fix first. Issues that are not resolved have no date, so they go last.
+  resolved: 'h.resolved_at DESC NULLS LAST, c.id DESC'
 }
 
 function sentimentFor(average) {
@@ -202,6 +211,23 @@ function trendFor(thisWeek, lastWeek) {
   if (thisWeek < lastWeek) return 'down'
   return 'flat'
 }
+
+// The accountability numbers (plan Section 7.5), worked out from the history times.
+//   response time:   from the first report to the FIRST Acknowledged row
+//   resolution time: from the first report to the LATEST Resolved row, only while the issue is resolved now
+function timelineFor(row) {
+  const first = new Date(row.first_reported_at).getTime()
+  const acknowledged = row.acknowledged_at ? new Date(row.acknowledged_at).getTime() : null
+  const resolved = row.status === 'resolved' && row.resolved_at ? new Date(row.resolved_at).getTime() : null
+
+  return {
+    acknowledgedAt: acknowledged === null ? null : row.acknowledged_at,
+    resolvedAt: resolved === null ? null : row.resolved_at,
+    responseTimeMs: acknowledged === null ? null : Math.max(0, acknowledged - first),
+    resolutionTimeMs: resolved === null ? null : Math.max(0, resolved - first)
+  }
+}
+
 
 function formatIssue(row) {
   const average = Math.round(row.avg_sentiment * 1000) / 1000
@@ -226,6 +252,8 @@ function formatIssue(row) {
       thisWeek: row.this_week,
       lastWeek: row.last_week
     },
+    // Response time and resolution time (see timelineFor)
+    timeline: timelineFor(row),
     // The me-too count of the issue. supported is true only for the signed-in viewer's own me-too.
     supporters: row.supporters,
     supported: row.supported,

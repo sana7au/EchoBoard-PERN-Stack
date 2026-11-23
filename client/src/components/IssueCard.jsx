@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
-import { ArrowRight, MapPin } from 'lucide-react'
+import { ArrowRight, CircleCheck, MapPin } from 'lucide-react'
 import { CATEGORY_BY_VALUE, formatDateTime, timeAgo } from '../lib/feed.js'
-import { TREND_STYLES } from '../lib/issues.js'
+import { TREND_STYLES, formatDuration } from '../lib/issues.js'
 import StatusBadge from './StatusBadge.jsx'
 import SentimentChip from './SentimentChip.jsx'
 import IssueMeToo from './IssueMeToo.jsx'
@@ -64,7 +64,22 @@ export default function IssueCard({ issue, index = 0, onMeToo }) {
           </dd>
         </div>
       </dl>
-
+        {issue.timeline && (issue.timeline.responseTimeMs !== null || issue.timeline.resolutionTimeMs !== null) && (
+        <p className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted">
+          {issue.timeline.responseTimeMs !== null && (
+            <span>
+              Acknowledged after{' '}
+              <span className="font-semibold text-text-main">{formatDuration(issue.timeline.responseTimeMs)}</span>
+            </span>
+          )}
+          {issue.timeline.resolutionTimeMs !== null && (
+            <span className="inline-flex items-center gap-1 font-semibold" style={{ color: '#00694d' }}>
+              <CircleCheck size={13} aria-hidden="true" />
+              Fixed in {formatDuration(issue.timeline.resolutionTimeMs)}
+            </span>
+          )}
+        </p>
+      )}
       <footer className="mt-4 flex flex-wrap items-center gap-3 border-t border-[#efe9db] pt-3">
         <IssueMeToo issue={issue} onMeToo={onMeToo} />
 

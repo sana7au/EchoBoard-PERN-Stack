@@ -7,7 +7,7 @@ import { authorHash } from '../utils/hmac.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
 import { queueClustering, refreshClustersOfPosts } from '../utils/clusterPost.js'
-
+import { sharedKeywords, tfidfSimilarities } from '../utils/cluster.js'
 const router = Router()
 
 // Everything under /api/staff needs a signed-in moderator or admin.
@@ -413,4 +413,93 @@ router.post('/posts/:id/ban', async (req, res) => {
   return res.json({ ...result, id: req.params.id })
 })
 
+// ---------------------------------------------------------------
+// GET /api/staff/duplicates   (moderators and admins)
+// Pairs of ACTIVE issues that may be the same problem, for the duplicate panel.
+//   - Only issues of the same building or the same target are compared (the clustering engine groups posts that way too)
+//   - Each issue is one document: its newest posts joined together
+//   - The score is the TF-IDF cosine similarity of the two documents (utils/cluster.js)
+//   - The pair is shown only from DUPLICATE_MIN_SIMILARITY. Lower it to see more pairs, raise it to see fewer.
+// keep is the issue with more reports (the older one if equal): the smaller issue merges into it.
+// No author is read anywhere: only the text of published posts and counts.
+// ---------------------------------------------------------------
+const DUPLICATE_MIN_SIMILARITY = 0.2
+const MAX_DUPLICATE_ISSUES = 100
+const MAX_DUPLICATE_PAIRS = 30
+
+function summarizeIssue(issue) {
+  return {
+    id: issue.id,
+    title: issue.title,
+    status: issue.status,
+    target: issue.target,
+    buildingName: issue.building_name,
+    reports: issue.reports
+  }
+}
+
+router.get('/duplicates', async (req, res) => {
+  const found = await pool.query(
+    `SELECT c.id, c.title, c.status, c.target, c.building_id, b.name AS building_name,
+            s.reports, s.first_reported, s.texts
+     FROM clusters c
+     LEFT JOIN buildings b ON b.id = c.building_id
+     JOIN LATERAL (
+       SELECT COUNT(*)::int AS reports,
+              MIN(p.created_at) AS first_reported,
+              (ARRAY_AGG(p.content ORDER BY p.created_at DESC))[1:20] AS texts
+       FROM posts p
+       WHERE p.cluster_id = c.id AND p.status = 'published'
+     ) s ON s.reports > 0
+     WHERE c.status <> 'resolved'
+     ORDER BY c.updated_at DESC
+     LIMIT $1`,
+    [MAX_DUPLICATE_ISSUES]
+  )
+
+  const issues = found.rows.map((row) => ({ ...row, document: row.texts.join(' ') }))
+
+  const sameSpot = (a, b) =>
+    (a.building_id && a.building_id === b.building_id) || a.target.toLowerCase() === b.target.toLowerCase()
+
+  const pairs = []
+
+  for (let index = 0; index < issues.length; index += 1) {
+    const a = issues[index]
+    const others = issues.slice(index + 1).filter((b) => sameSpot(a, b))
+
+    if (others.length === 0) continue
+
+    const similarities = tfidfSimilarities(
+      a.document,
+      others.map((b) => b.document)
+    )
+
+    others.forEach((b, position) => {
+      const similarity = similarities[position]
+
+      if (similarity < DUPLICATE_MIN_SIMILARITY) return
+
+      const aKeeps = a.reports > b.reports || (a.reports === b.reports && a.first_reported <= b.first_reported)
+      const keep = aKeeps ? a : b
+      const merge = aKeeps ? b : a
+
+      pairs.push({
+        id: `${keep.id}:${merge.id}`,
+        similarity: Math.round(similarity * 1000) / 1000,
+        keywords: sharedKeywords(a.document, b.document, 6),
+        keep: summarizeIssue(keep),
+        merge: summarizeIssue(merge)
+      })
+    })
+  }
+
+  pairs.sort((x, y) => y.similarity - x.similarity)
+
+  return res.json({
+    pairs: pairs.slice(0, MAX_DUPLICATE_PAIRS),
+    total: pairs.length,
+    minSimilarity: DUPLICATE_MIN_SIMILARITY
+  })
+})
 export default router

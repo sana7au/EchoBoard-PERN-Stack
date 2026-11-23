@@ -131,7 +131,7 @@ export default function Issues() {
             )
           })}
         </nav>
-
+        {tab.intro && <p className="mt-4 rounded-xl bg-vanilla p-3 text-sm text-text-main">{tab.intro}</p>}
         {/* Category filter. The chips scroll sideways on phones, so the page height never changes. */}
         <div role="group" aria-label="Filter by category" className="mt-4 flex gap-2 overflow-x-auto pb-1">
           <Chip active={!category} onClick={() => setCategory('')}>

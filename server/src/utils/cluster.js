@@ -145,3 +145,26 @@ export function makeTitle(target, keywords) {
 
   return title.slice(0, 150)
 }
+
+// The words that two texts have in common, for the duplicate panel ("why were these two grouped together?").
+// Short words, numbers and negations are left out, so the list reads like keywords.
+export function sharedKeywords(textA, textB, limit = 5) {
+  const countWords = (text) => {
+    const counts = new Map()
+
+    for (const token of plainTokens(text)) {
+      if (token.length < 3 || NEGATIONS.has(token) || /^\d+$/.test(token)) continue
+      counts.set(token, (counts.get(token) || 0) + 1)
+    }
+
+    return counts
+  }
+
+  const a = countWords(textA)
+  const b = countWords(textB)
+
+  return [...a.keys()]
+    .filter((token) => b.has(token))
+    .sort((x, y) => b.get(y) + a.get(y) - (b.get(x) + a.get(x)) || x.localeCompare(y))
+    .slice(0, limit)
+}

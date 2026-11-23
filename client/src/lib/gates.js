@@ -29,7 +29,9 @@ export const GATED_ACTIONS = {
   staff_analytics: { label: 'Open analytics', minRole: 'admin' },
   staff_users: { label: 'Manage users and roles', minRole: 'admin' },
   staff_audit: { label: 'View the audit log', minRole: 'admin' },
-  manage_issue: { label: 'Manage an issue', minRole: 'admin' }
+  manage_issue: { label: 'Manage an issue', minRole: 'admin' },
+  review_duplicates: { label: 'Review duplicate issues', minRole: 'moderator' }
+  
 }
 
 const DENIED_MESSAGES = {
