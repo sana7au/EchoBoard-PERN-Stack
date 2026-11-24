@@ -10,13 +10,13 @@ export const MAP_STATUSES = ['open', 'acknowledged', 'in_progress', 'resolved']
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
-function readText(query, field) {
+export function readText(query, field) {
   const value = query[field]
   return typeof value === 'string' ? value.trim() : ''
 }
 
 // A calendar date such as 2026-11-21. 2026-13-40 and 2026-02-31 are refused.
-function readDate(query, field) {
+export function readDate(query, field) {
   const text = readText(query, field)
 
   if (text === '') return null

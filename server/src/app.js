@@ -10,6 +10,7 @@ import mapRouter from './routes/map.js'
 import pollsRouter from './routes/polls.js'
 import issuesRouter from './routes/issues.js'
 import notificationsRouter from './routes/notifications.js'
+import analyticsRouter from './routes/analytics.js'
 import staffRouter from './routes/staff.js'
 import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
@@ -66,6 +67,7 @@ app.use('/api/posts', postsRouter)
 app.use('/api/polls', pollsRouter)
 app.use('/api/issues', issuesRouter)
 app.use('/api/notifications', notificationsRouter)
+app.use('/api/staff/analytics', analyticsRouter)
 app.use('/api/staff', staffRouter)
 app.use('/api', mapRouter)
 
