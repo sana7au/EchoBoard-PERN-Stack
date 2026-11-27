@@ -14,7 +14,7 @@ import analyticsRouter from './routes/analytics.js'
 import staffRouter from './routes/staff.js'
 import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
-
+import adminRouter from './routes/admin.js'
 
 const app = express()
 
@@ -68,6 +68,7 @@ app.use('/api/polls', pollsRouter)
 app.use('/api/issues', issuesRouter)
 app.use('/api/notifications', notificationsRouter)
 app.use('/api/staff/analytics', analyticsRouter)
+app.use('/api/staff', adminRouter)
 app.use('/api/staff', staffRouter)
 app.use('/api', mapRouter)
 
