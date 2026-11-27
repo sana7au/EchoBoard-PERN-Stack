@@ -145,7 +145,7 @@ export default function Navbar({ transparentAtTop = false }) {
 
   return (
     <>
-      <header className={`fixed inset-x-0 top-0 z-50 border-b transition-all duration-300 ${barStyle}`}>
+        <header className={`fixed inset-x-0 top-0 z-50 border-b transition-all duration-300 print:hidden ${barStyle}`}>
         <div className="mx-auto flex h-16 max-w-300 items-center gap-3 px-4">
           <Link to="/home" className="shrink-0 font-heading text-2xl font-bold text-ink-teal">
             Echo<span className="text-deep-teal">Board</span>

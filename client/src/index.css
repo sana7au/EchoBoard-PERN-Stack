@@ -667,3 +667,42 @@ button.hm-cell:hover {
     transform: none;
   }
 }
+
+/* Print (H35): the analytics report prints cleanly. The navbar and the Staff Console tabs are hidden with print: classes. */
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+  }
+
+  /* Keep the heatmap colors on paper */
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .lp-page-in {
+    animation: none !important;
+  }
+
+  .lp-card {
+    box-shadow: none;
+  }
+
+  /* A table row never splits across two pages, and the header row repeats on each page */
+  tr {
+    break-inside: avoid;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  h2 {
+    break-after: avoid;
+  }
+}

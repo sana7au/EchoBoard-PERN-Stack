@@ -1,5 +1,7 @@
 import { useCallback, useMemo } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
+import { Printer } from 'lucide-react'
+import { EMPTY_FILTERS, filtersToQuery, readFilters } from '../../lib/analyticsFilters.js'
 import { EMPTY_FILTERS, readFilters } from '../../lib/analyticsFilters.js'
 import { useAnalyticsData } from '../../lib/useAnalytics.js'
 import { useHeatmap } from '../../lib/useHeatmap.js'
@@ -13,6 +15,7 @@ import {
   IssueFlowChart,
   SentimentTrendChart
 } from '../../components/AnalyticsCharts.jsx'
+import ExportCsvButton from '../../components/ExportCsvButton.jsx'
 
 // The analytics page of the Staff Console (admin only, StaffLayout checks the role).
 // The filters live in the address bar, so refresh, back and shared links all keep them.
@@ -22,7 +25,8 @@ export default function Analytics() {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const filters = useMemo(() => readFilters(searchParams), [searchParams])
-
+ 
+  const reportQuery = filtersToQuery(filters)
   const summary = useAnalyticsData('summary', filters)
   const trend = useAnalyticsData('trend', filters)
   const byDepartment = useAnalyticsData('by-department', filters)
@@ -66,12 +70,29 @@ export default function Analytics() {
 
   return (
     <main className="lp-page-in mx-auto max-w-300 px-5 py-8 sm:py-10">
-      <header>
-        <h1 className="font-heading text-3xl font-bold text-ink-teal sm:text-4xl">Analytics</h1>
-        <p className="mt-2 max-w-2xl text-text-muted">
-          Where students are unhappy, and whether the university is responding. Every number comes from published
-          feedback only, and averages for groups with too few posts are hidden.
-        </p>
+        <header className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="font-heading text-3xl font-bold text-ink-teal sm:text-4xl">Analytics</h1>
+          <p className="mt-2 max-w-2xl text-text-muted">
+            Where students are unhappy, and whether the university is responding. Every number comes from published
+            feedback only, and averages for groups with too few posts are hidden.
+          </p>
+          <p className="mt-2 max-w-2xl text-xs text-text-muted">
+            The CSV lists the published posts that match the filters, with no author, user id or hash. Posts from a
+            department and week with too few posts are left out.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <ExportCsvButton filters={filters} />
+          <Link
+            to={{ pathname: '/staff/analytics/report', search: reportQuery ? `?${reportQuery}` : '' }}
+            className="inline-flex h-11 items-center gap-2 rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
+          >
+            <Printer size={16} aria-hidden="true" />
+            Print report
+          </Link>
+        </div>
       </header>
 
       <div className="mt-6">

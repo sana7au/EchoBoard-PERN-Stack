@@ -6,7 +6,7 @@ export default function AppLayout() {
   return (
     <>
       <Navbar />
-      <div className="pt-16">
+        <div className="pt-16 print:pt-0">
         <GuestBanner />
         <Outlet />
       </div>

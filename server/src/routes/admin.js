@@ -7,6 +7,10 @@ import { classifyEmail } from '../utils/emailRules.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
 import { readDate } from '../utils/mapFilters.js'
+import config from '../config/env.js'
+import { parseAnalyticsFilters, postFilter } from '../utils/analytics.js'
+import { toCsv } from '../utils/csv.js'
+
 
 const router = Router()
 
@@ -353,4 +357,122 @@ router.get('/audit', adminGuards, async (req, res) => {
   })
 })
 
+
+// ---------------------------------------------------------------
+// GET /api/staff/export.csv?category=&sentiment=&departmentId=&from=&to=   (admin only, FR19)
+// The published posts that match the filters, as a CSV file for Excel. With no dates it covers all time.
+//
+// No identity: there is no author, user, hash, email or id column. Only the masked text and the numbers around it.
+// Small groups: a post is left out when its department and week hold fewer than MIN_GROUP_SIZE posts (under the
+// same filters). That is the rule the heatmap drawer uses, so the export never shows what the drawer hides.
+// The answer says how many posts were left out (X-Export-Hidden). At most EXPORT_MAX_ROWS rows, newest first.
+// ---------------------------------------------------------------
+const EXPORT_MAX_ROWS = 20000
+
+const EXPORT_COLUMNS = [
+  { header: 'Date posted', key: 'posted', type: 'text' },
+  { header: 'Week starting (Monday)', key: 'week', type: 'text' },
+  { header: 'Department', key: 'department', type: 'text' },
+  { header: 'Category', key: 'category', type: 'text' },
+  { header: 'Target', key: 'target', type: 'text' },
+  { header: 'Building', key: 'building', type: 'text' },
+  { header: 'Floor', key: 'floor', type: 'text' },
+  { header: 'Room', key: 'room', type: 'text' },
+  { header: 'Rating (1-5)', key: 'rating', type: 'number' },
+  { header: 'Sentiment', key: 'sentiment', type: 'text' },
+  { header: 'Sentiment score', key: 'score', type: 'number' },
+  { header: 'Me too', key: 'meToo', type: 'number' },
+  { header: 'Issue', key: 'issue', type: 'text' },
+  { header: 'Issue status', key: 'issueStatus', type: 'text' },
+  { header: 'Feedback', key: 'feedback', type: 'text' }
+]
+
+// open becomes Open, in_progress becomes In progress
+function titleCase(text) {
+  if (!text) return ''
+
+  const words = String(text).replace(/_/g, ' ')
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+router.get('/export.csv', adminGuards, async (req, res) => {
+  const filters = parseAnalyticsFilters(req.query)
+  const post = postFilter(filters, 1)
+
+  const minRef = `$${post.params.length + 1}`
+  const limitRef = `$${post.params.length + 2}`
+
+  // One row per matching post, with the size of its department-and-week group next to it
+  const scope = `
+    SELECT p.id, p.created_at, p.department_id, p.building_id, p.cluster_id, p.category, p.target, p.rating,
+           p.content, p.sentiment_label, p.sentiment_score, p.floor, p.room,
+           COUNT(*) OVER (PARTITION BY p.department_id, date_trunc('week', p.created_at))::int AS cell_posts
+    FROM posts p
+    WHERE p.status = 'published'${post.clause}`
+
+  const [counts, found] = await Promise.all([
+    pool.query(
+      `WITH scope AS (${scope})
+       SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE cell_posts < ${minRef}::int)::int AS hidden
+       FROM scope`,
+      [...post.params, config.minGroupSize]
+    ),
+    pool.query(
+      `WITH scope AS (${scope})
+       SELECT to_char(s.created_at, 'YYYY-MM-DD HH24:MI') AS posted,
+              to_char(date_trunc('week', s.created_at), 'YYYY-MM-DD') AS week,
+              d.name AS department, s.category, s.target, b.name AS building, s.floor, s.room, s.rating,
+              s.sentiment_label, s.sentiment_score,
+              (SELECT COUNT(*)::int FROM post_votes v WHERE v.post_id = s.id) AS me_too,
+              c.title AS issue, c.status AS issue_status, s.content
+       FROM scope s
+       LEFT JOIN departments d ON d.id = s.department_id
+       LEFT JOIN buildings b ON b.id = s.building_id
+       LEFT JOIN clusters c ON c.id = s.cluster_id
+       WHERE s.cell_posts >= ${minRef}::int
+       ORDER BY s.created_at DESC, s.id DESC
+       LIMIT ${limitRef}`,
+      [...post.params, config.minGroupSize, EXPORT_MAX_ROWS + 1]
+    )
+  ])
+
+  // One extra row tells us whether the cap cut something off
+  const truncated = found.rows.length > EXPORT_MAX_ROWS
+  const rows = truncated ? found.rows.slice(0, EXPORT_MAX_ROWS) : found.rows
+
+  const csv = toCsv(
+    EXPORT_COLUMNS,
+    rows.map((row) => ({
+      posted: row.posted,
+      week: row.week,
+      department: row.department || 'Not assigned',
+      category: titleCase(row.category),
+      target: row.target,
+      building: row.building || '',
+      floor: row.floor || '',
+      room: row.room || '',
+      rating: row.rating,
+      sentiment: titleCase(row.sentiment_label),
+      score: row.sentiment_score,
+      meToo: row.me_too,
+      issue: row.issue || '',
+      issueStatus: titleCase(row.issue_status),
+      feedback: row.content
+    }))
+  )
+
+  const stamp = new Date().toISOString().slice(0, 10)
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+  res.setHeader('Content-Disposition', `attachment; filename="echoboard-feedback-${stamp}.csv"`)
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Export-Rows', String(rows.length))
+  res.setHeader('X-Export-Hidden', String(counts.rows[0].hidden))
+  res.setHeader('X-Export-Truncated', String(truncated))
+  res.setHeader('X-Export-Min-Group', String(config.minGroupSize))
+  res.setHeader('X-Export-Limit', String(EXPORT_MAX_ROWS))
+
+  return res.status(200).send(csv)
+})
 export default router

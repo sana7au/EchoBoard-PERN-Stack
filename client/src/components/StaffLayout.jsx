@@ -72,7 +72,7 @@ export default function StaffLayout() {
 
   return (
     <>
-      <div className="border-b border-[#e7e1d3] bg-white">
+      <div className="border-b border-[#e7e1d3] bg-white print:hidden">
         <div className="mx-auto max-w-300 px-5 pt-5">
           <div className="flex flex-wrap items-center gap-3">
             <span className="flex h-10 w-10 items-center justify-center rounded-full bg-mist text-deep-teal">

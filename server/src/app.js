@@ -33,7 +33,16 @@ app.use(
       const error = new Error('Origin not allowed')
       error.code = 'CORS_BLOCKED'
       return callback(error)
-    }
+    },
+    // The CSV export tells the page how many posts it contains and how many were left out
+    exposedHeaders: [
+      'Content-Disposition',
+      'X-Export-Rows',
+      'X-Export-Hidden',
+      'X-Export-Truncated',
+      'X-Export-Min-Group',
+      'X-Export-Limit'
+    ]
   })
 )
 

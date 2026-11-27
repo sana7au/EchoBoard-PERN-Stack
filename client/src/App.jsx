@@ -22,6 +22,7 @@ import { ALL_PAGES } from './lib/menu.js'
 import Analytics from './pages/staff/Analytics.jsx'
 import Users from './pages/staff/Users.jsx'
 import Audit from './pages/staff/Audit.jsx'
+import Report from './pages/staff/Report.jsx'
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
   '/feedback',
@@ -92,8 +93,9 @@ export default function App() {
           {/* Staff Console: one layout checks the role for every page inside it */}
           <Route path="/staff" element={<Navigate to="/staff/moderation" replace />} />
           <Route element={<StaffLayout />}>
-              <Route path="/staff/moderation" element={<Moderation />} />
+            <Route path="/staff/moderation" element={<Moderation />} />
             <Route path="/staff/analytics" element={<Analytics />} />
+            <Route path="/staff/analytics/report" element={<Report />} />
             <Route path="/staff/users" element={<Users />} />
             <Route path="/staff/audit" element={<Audit />} />
             {STAFF_PLACEHOLDERS.map(placeholderRoute)}
