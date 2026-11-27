@@ -15,6 +15,7 @@ import staffRouter from './routes/staff.js'
 import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
 import adminRouter from './routes/admin.js'
+import homeRouter from './routes/home.js'
 
 const app = express()
 
@@ -72,6 +73,7 @@ app.get('/api/health', async (req, res) => {
 
 // Routes
 app.use('/api/auth', authLimiter, authRouter)
+app.use('/api/home', homeRouter)
 app.use('/api/posts', postsRouter)
 app.use('/api/polls', pollsRouter)
 app.use('/api/issues', issuesRouter)
