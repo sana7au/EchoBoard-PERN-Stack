@@ -642,3 +642,28 @@ body {
     animation: none !important;
   }
 }
+
+/* Analytics heatmap (H32): hidden cells (fewer than the minimum group size) get a light striped pattern */
+.hm-striped {
+  background-image: repeating-linear-gradient(45deg, #efe9db 0, #efe9db 6px, #faf7f0 6px, #faf7f0 12px);
+  border: 1px dashed #d8d2c3;
+  color: #5b6f6c;
+  font-weight: 600;
+}
+
+.hm-cell {
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+
+button.hm-cell:hover {
+  transform: translateY(-1px) scale(1.04);
+  box-shadow: 0 4px 10px rgba(19, 78, 74, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hm-cell,
+  button.hm-cell:hover {
+    transition: none;
+    transform: none;
+  }
+}

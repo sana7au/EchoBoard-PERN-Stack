@@ -4,7 +4,7 @@ import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
 import { issueFilter, issueScopeSql, parseAnalyticsFilters, postFilter, sentimentLabel } from '../utils/analytics.js'
-
+import { readDate, readText } from '../utils/mapFilters.js'
 const router = Router()
 
 // Analytics are for admins only (plan Section 2.5). The role is read from the database again on every request.
@@ -344,4 +344,263 @@ router.get('/top-issues', async (req, res) => {
   })
 })
 
+
+// ---------------------------------------------------------------
+// H32: heatmap (FR16)
+// Rows are departments, columns are weeks (Monday to Sunday), the color is the average sentiment.
+// A cell with fewer than MIN_GROUP_SIZE published posts is hidden: no average and no post count are sent.
+// The drill-down route refuses such a cell too, so it cannot be opened by calling the API by hand.
+// ---------------------------------------------------------------
+const MAX_HEATMAP_DAYS = 365
+const DRILL_DEFAULT_LIMIT = 20
+const DRILL_MAX_LIMIT = 50
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function readWholeNumber(query, field, fallback, min, max) {
+  const text = readText(query, field)
+
+  if (text === '') return fallback
+
+  const number = Number(text)
+
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new AppError(400, 'VALIDATION_ERROR', `${field} must be a whole number from ${min} to ${max}.`, { field })
+  }
+
+  return number
+}
+
+// The weeks the grid covers. With no dates: the last 12 weeks including this one (the same rule as the trend).
+// The range is worked out by the database, so "today" follows the database clock like every other date here.
+async function resolveWeekRange(filters) {
+  const range = await pool.query(
+    `SELECT to_char(r.to_day, 'YYYY-MM-DD') AS to_day,
+            to_char(COALESCE($1::date, r.to_day - 77), 'YYYY-MM-DD') AS from_day
+     FROM (SELECT COALESCE($2::date, CURRENT_DATE) AS to_day) r`,
+    [filters.from, filters.to]
+  )
+
+  const { from_day: fromDay, to_day: toDay } = range.rows[0]
+  const days = (Date.parse(toDay) - Date.parse(fromDay)) / 86400000
+
+  if (days < 0) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'The start date must not be later than the end date.', { field: 'from' })
+  }
+
+  if (days > MAX_HEATMAP_DAYS) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Choose a range of one year or less.', { field: 'from' })
+  }
+
+  return { fromDay, toDay }
+}
+
+// ---------------------------------------------------------------
+// GET /api/staff/analytics/heatmap?category=&sentiment=&departmentId=&from=&to=
+// ---------------------------------------------------------------
+router.get('/heatmap', async (req, res) => {
+  const filters = parseAnalyticsFilters(req.query)
+  const { fromDay, toDay } = await resolveWeekRange(filters)
+
+  // The weeks are the date range, so the date filters are left out of the clause
+  const post = postFilter(filters, 3, { dates: false })
+
+  const [weekRows, departmentRows, cellRows] = await Promise.all([
+    pool.query(
+      `SELECT to_char(w.week_start, 'YYYY-MM-DD') AS week_start
+       FROM (
+         SELECT generate_series(date_trunc('week', $1::date), date_trunc('week', $2::date), INTERVAL '1 week') AS week_start
+       ) w
+       ORDER BY w.week_start ASC`,
+      [fromDay, toDay]
+    ),
+    pool.query('SELECT id, code, name FROM departments ORDER BY name ASC'),
+    pool.query(
+      `SELECT to_char(date_trunc('week', p.created_at), 'YYYY-MM-DD') AS week_start,
+              p.department_id,
+              COUNT(*)::int AS posts,
+              AVG(p.sentiment_score)::double precision AS avg_sentiment
+       FROM posts p
+       WHERE p.status = 'published'
+         AND p.created_at >= date_trunc('week', $1::date)
+         AND p.created_at < date_trunc('week', $2::date) + INTERVAL '1 week'${post.clause}
+       GROUP BY 1, 2`,
+      [fromDay, toDay, ...post.params]
+    )
+  ])
+
+  const weeks = weekRows.rows.map((row) => row.week_start)
+
+  const byCell = new Map()
+  for (const row of cellRows.rows) {
+    byCell.set(`${row.department_id || 'none'}|${row.week_start}`, row)
+  }
+
+  let hiddenCells = 0
+
+  const buildRow = (id, code, name) => {
+    let total = 0
+
+    const cells = weeks.map((weekStart) => {
+      const found = byCell.get(`${id || 'none'}|${weekStart}`)
+      const posts = found ? found.posts : 0
+      total += posts
+
+      const hidden = hideSmall(found ? found.avg_sentiment : null, posts)
+      if (hidden.small) hiddenCells += 1
+
+      return {
+        weekStart,
+        // A hidden cell sends no count and no average
+        posts: hidden.small ? null : posts,
+        avgSentiment: hidden.avgSentiment,
+        sentiment: sentimentLabel(hidden.avgSentiment),
+        small: hidden.small
+      }
+    })
+
+    return { id, code, name, total, cells }
+  }
+
+  const wanted = filters.departmentId
+    ? departmentRows.rows.filter((department) => department.id === filters.departmentId.toLowerCase())
+    : departmentRows.rows
+
+  const rows = wanted.map((department) => buildRow(department.id, department.code, department.name))
+
+  // Feedback that has no department gets its own row, only when there is some
+  const hasUnassigned = [...byCell.keys()].some((key) => key.startsWith('none|'))
+  if (!filters.departmentId && hasUnassigned) {
+    rows.push(buildRow(null, null, 'Not assigned'))
+  }
+
+  return res.json({
+    filters: echoFilters(filters),
+    range: { from: fromDay, to: toDay },
+    minGroupSize: config.minGroupSize,
+    weeks,
+    // Every department, so the filter bar can list them even when one is selected
+    departments: departmentRows.rows.map((department) => ({
+      id: department.id,
+      code: department.code,
+      name: department.name
+    })),
+    rows: rows.map(({ id, code, name, cells }) => ({ id, code, name, cells })),
+    hiddenCells,
+    generatedAt: new Date().toISOString()
+  })
+})
+
+// ---------------------------------------------------------------
+// GET /api/staff/analytics/heatmap/posts?cellDepartment=<id or none>&weekStart=YYYY-MM-DD
+//     &category=&sentiment=&limit=20&offset=0
+// The posts behind ONE cell (the drill-down drawer). The same rules as the heatmap: published posts of that
+// department in that Monday to Sunday week, narrowed by category and sentiment.
+// A cell with fewer than MIN_GROUP_SIZE posts answers 403 SMALL_GROUP. No author is read anywhere.
+// ---------------------------------------------------------------
+router.get('/heatmap/posts', async (req, res) => {
+  const filters = parseAnalyticsFilters(req.query)
+
+  const weekStart = readDate(req.query, 'weekStart')
+  if (!weekStart) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Choose a week.', { field: 'weekStart' })
+  }
+
+  const cellDepartment = readText(req.query, 'cellDepartment').toLowerCase()
+  if (cellDepartment !== 'none' && !UUID_PATTERN.test(cellDepartment)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Choose a valid department.', { field: 'cellDepartment' })
+  }
+
+  const limit = readWholeNumber(req.query, 'limit', DRILL_DEFAULT_LIMIT, 1, DRILL_MAX_LIMIT)
+  const offset = readWholeNumber(req.query, 'offset', 0, 0, 100000)
+
+  // The cell itself fixes the department and the week, so those filters are not used here
+  const extra = postFilter({ ...filters, departmentId: null, from: null, to: null }, 3, { dates: false })
+
+  let departmentName = 'Not assigned'
+  const params = [weekStart]
+  let where = `p.status = 'published'
+    AND p.created_at >= date_trunc('week', $1::date)
+    AND p.created_at < date_trunc('week', $1::date) + INTERVAL '1 week'`
+
+  if (cellDepartment === 'none') {
+    where += ' AND p.department_id IS NULL'
+  } else {
+    const found = await pool.query('SELECT name FROM departments WHERE id = $1', [cellDepartment])
+
+    if (found.rowCount === 0) {
+      throw new AppError(404, 'NOT_FOUND', 'Department not found.')
+    }
+
+    departmentName = found.rows[0].name
+    params.push(cellDepartment)
+    where += ` AND p.department_id = $2::uuid`
+  }
+
+  // The category and sentiment placeholders must follow the ones above ($1 and maybe $2)
+  const extraShift = postFilter({ ...filters, departmentId: null, from: null, to: null }, params.length + 1, {
+    dates: false
+  })
+  where += extraShift.clause
+  params.push(...extraShift.params)
+
+  // `extra` was only built to show the shape; extraShift is the one used
+  void extra
+
+  const count = await pool.query(
+    `SELECT to_char(date_trunc('week', $1::date), 'YYYY-MM-DD') AS week_start,
+            COUNT(*)::int AS total,
+            AVG(p.sentiment_score)::double precision AS avg_sentiment
+     FROM posts p
+     WHERE ${where}`,
+    params
+  )
+
+  const total = count.rows[0].total
+
+  if (total < config.minGroupSize) {
+    throw new AppError(
+      403,
+      'SMALL_GROUP',
+      `This cell has fewer than ${config.minGroupSize} posts, so its posts are hidden to protect privacy.`
+    )
+  }
+
+  const limitRef = `$${params.length + 1}`
+  const offsetRef = `$${params.length + 2}`
+
+  const result = await pool.query(
+    `SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label, p.floor, p.room,
+            b.name AS building_name, p.created_at
+     FROM posts p
+     LEFT JOIN buildings b ON b.id = p.building_id
+     WHERE ${where}
+     ORDER BY p.created_at DESC, p.id DESC
+     LIMIT ${limitRef} OFFSET ${offsetRef}`,
+    [...params, limit, offset]
+  )
+
+  const average = round(count.rows[0].avg_sentiment, 3)
+
+  return res.json({
+    department: { id: cellDepartment === 'none' ? null : cellDepartment, name: departmentName },
+    weekStart: count.rows[0].week_start,
+    minGroupSize: config.minGroupSize,
+    total,
+    avgSentiment: average,
+    sentiment: sentimentLabel(average),
+    posts: result.rows.map((row) => ({
+      id: row.id,
+      category: row.category,
+      target: row.target,
+      rating: row.rating,
+      content: row.content,
+      sentiment: row.sentiment_label,
+      buildingName: row.building_name,
+      floor: row.floor,
+      room: row.room,
+      createdAt: row.created_at
+    })),
+    hasMore: offset + result.rows.length < total
+  })
+})
 export default router

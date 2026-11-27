@@ -19,7 +19,7 @@ import StaffLayout from './components/StaffLayout.jsx'
 import AuthGateModal from './components/AuthGateModal.jsx'
 import PlaceholderPage from './components/PlaceholderPage.jsx'
 import { ALL_PAGES } from './lib/menu.js'
-
+import Analytics from './pages/staff/Analytics.jsx'
 
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
@@ -38,8 +38,9 @@ const REAL_PAGES = new Set([
   '/issues',
   '/issues/in-progress',
   '/issues/fixes',
-  '/issues/top',
-  '/staff/moderation'
+   '/issues/top',
+  '/staff/moderation',
+  '/staff/analytics'
 ])
 
 // Placeholders are split in two: public ones, and Staff Console ones that live inside the staff layout
@@ -89,6 +90,7 @@ export default function App() {
           <Route path="/staff" element={<Navigate to="/staff/moderation" replace />} />
           <Route element={<StaffLayout />}>
             <Route path="/staff/moderation" element={<Moderation />} />
+            <Route path="/staff/analytics" element={<Analytics />} />
             {STAFF_PLACEHOLDERS.map(placeholderRoute)}
           </Route>
         </Route>
