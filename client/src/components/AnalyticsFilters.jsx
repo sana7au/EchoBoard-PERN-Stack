@@ -139,7 +139,7 @@ export default function AnalyticsFilters({ filters, departments, onChange, onCle
 
         <div className="flex flex-wrap items-center gap-2">
           <Preset active={noDates} onClick={() => onChange({ from: '', to: '' })}>
-            Last 12 weeks
+            Default range
           </Preset>
           <Preset
             active={!filters.to && filters.from === daysAgoDate(28)}
@@ -183,7 +183,8 @@ export default function AnalyticsFilters({ filters, departments, onChange, onCle
             />
           </div>
         </div>
-        <p className="mt-2 text-xs text-text-muted">Whole weeks are shown (Monday to Sunday), up to one year.</p>
+        <p className="mt-2 text-xs text-text-muted"> With no dates, the number cards count all time and the charts and heatmap show the last 12 weeks. Weeks
+          start on Monday. The charts cover one year at most..</p>
       </div>
     </section>
   )
