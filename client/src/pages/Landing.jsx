@@ -318,16 +318,12 @@ export default function Landing() {
       </section>
 
       {/* 5. Final call to action (vanilla band) */}
-      <RevealGroup className="bg-vanilla px-5 py-20 text-center" threshold={0.3}>
+      <RevealGroup className="bg-vanilla px-5 py-15 text-center" threshold={0.3}>
         <div className="mx-auto max-w-3xl">
           <h2 className="lp-reveal font-heading text-3xl font-bold text-ink-teal md:text-5xl">
             Every issue deserves attention. Every voice deserves to be heard.
           </h2>
           <div className="lp-reveal mt-10" style={delay(150)}>
-            <button type="button" onClick={handleEnter} className={`${primaryButton} lp-pulse`}>
-              Enter EchoBoard
-              <ArrowRight size={20} aria-hidden="true" />
-            </button>
           </div>
         </div>
       </RevealGroup>
@@ -357,7 +353,21 @@ export default function Landing() {
           </div>
         </div>
         <div className="border-t border-white/15 px-5 py-5 text-center text-xs">
-          Air University, Aerospace and Aviation Campus, Kamra | Full Stack Development project
+          <a
+            href="https://github.com/sana7au/EchoBoard-PERN-Stack.git"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline underline-offset-4 hover:text-bright-teal"
+          >
+            GitHub Repository
+          </a>
+          <span className="mx-2">|</span>
+          <a
+            href="mailto:sanafatimaa077@gmail.com"
+            className="underline underline-offset-4 hover:text-bright-teal"
+          >
+            Contact Us
+          </a>
         </div>
       </footer>
     </div>
