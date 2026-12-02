@@ -23,6 +23,7 @@ import Analytics from './pages/staff/Analytics.jsx'
 import Users from './pages/staff/Users.jsx'
 import Audit from './pages/staff/Audit.jsx'
 import Report from './pages/staff/Report.jsx'
+import { HowItWorks, Privacy, Faq } from './pages/About.jsx'
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
   '/feedback',
@@ -40,11 +41,14 @@ const REAL_PAGES = new Set([
   '/issues',
   '/issues/in-progress',
   '/issues/fixes',
-   '/issues/top',
-   '/staff/moderation',
+  '/issues/top',
+  '/staff/moderation',
   '/staff/analytics',
   '/staff/users',
-  '/staff/audit'
+  '/staff/audit',
+  '/about',
+  '/about/privacy',
+  '/about/faq'
 ])
 
 // Placeholders are split in two: public ones, and Staff Console ones that live inside the staff layout
@@ -88,6 +92,9 @@ export default function App() {
           <Route path="/issues/fixes" element={<Issues />} />
           <Route path="/issues/top" element={<Issues />} />
           <Route path="/issues/:id" element={<IssueDetail />} /> 
+          <Route path="/about" element={<HowItWorks />} />
+          <Route path="/about/privacy" element={<Privacy />} />
+          <Route path="/about/faq" element={<Faq />} />
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
           {/* Staff Console: one layout checks the role for every page inside it */}
