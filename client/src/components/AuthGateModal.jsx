@@ -302,6 +302,138 @@ function GateDialog() {
     }
   }
 
+    // ------------------------------------------------------------------
+  // Forgot password: email, then the 6-digit code with a new password, then back to the login
+  // ------------------------------------------------------------------
+  const goToForgot = () => {
+    setStep('forgot')
+    setPassword('')
+    setShowPassword(false)
+    setCode('')
+    setError('')
+    setInfo('')
+  }
+
+  const backToLogin = () => {
+    setMode('login')
+    setStep('email')
+    setPassword('')
+    setShowPassword(false)
+    setCode('')
+    setError('')
+    setInfo('')
+  }
+
+  const submitForgot = async (event) => {
+    event.preventDefault()
+    if (busy) return
+
+    const cleanEmail = email.trim().toLowerCase()
+
+    if (!cleanEmail) {
+      setError('Enter your email address.')
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/forgot-password', {
+        method: 'POST',
+        auth: false,
+        body: { email: cleanEmail }
+      })
+
+      // The answer is the same for every email, so the page never says whether an account exists
+      setEmail(cleanEmail)
+      setCode('')
+      setPassword('')
+      setShowPassword(false)
+      startCooldown(data.resendAfterSeconds)
+      setInfo(data.message)
+      setStep('reset')
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resendReset = async () => {
+    if (busy || cooldown > 0) return
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/forgot-password', {
+        method: 'POST',
+        auth: false,
+        body: { email: email.trim().toLowerCase() }
+      })
+
+      startCooldown(data.resendAfterSeconds)
+      setCode('')
+      setInfo('If this email has an account, we sent a new code.')
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitReset = async (event) => {
+    event.preventDefault()
+    if (busy) return
+
+    const cleanEmail = email.trim().toLowerCase()
+
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit code.')
+      return
+    }
+
+    // Same rules as the server: the checklist under the field shows what is still missing
+    const strength = checkPassword(password, cleanEmail)
+
+    if (!strength.ok) {
+      setError(`Choose a stronger password. ${strength.problems[0]}`)
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/reset-password', {
+        method: 'POST',
+        auth: false,
+        body: { email: cleanEmail, code, password }
+      })
+
+      // The reset does not sign the person in. They log in with the new password.
+      setMode('login')
+      setStep('email')
+      setPassword('')
+      setShowPassword(false)
+      setCode('')
+      setInfo(data.message || 'Your password was updated. Log in with your new password.')
+    } catch (err) {
+      if (!(err instanceof ApiError)) {
+        setError('Something went wrong. Please try again.')
+      } else {
+        if (err.code === 'INVALID_CODE') setCode('')
+        setError(err.message)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
   // Sign in with Google: Google proved the mailbox, so there is no code and no second login.
   // The server checks the Google token and the person is signed in at once (a pending action carries on).
   const handleGoogle = async (credential) => {
@@ -332,8 +464,14 @@ function GateDialog() {
   let title = mode === 'join' ? 'Join EchoBoard' : 'Welcome back'
   let TitleIcon = Lock
 
-  if (step === 'otp') {
+    if (step === 'otp') {
     title = 'Check your email'
+    TitleIcon = KeyRound
+  } else if (step === 'forgot') {
+    title = 'Reset your password'
+    TitleIcon = KeyRound
+  } else if (step === 'reset') {
+    title = 'Choose a new password'
     TitleIcon = KeyRound
   } else if (step === 'blocked') {
     title = blockedRole === 'guest' ? 'View-only mode' : 'Not available for your role'
@@ -407,12 +545,16 @@ function GateDialog() {
             </div>
 
             <div>
-              <label
-                htmlFor="gate-password"
-                className="mb-1.5 block text-sm font-semibold text-ink-teal"
-              >
-                Password
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-3">
+                <label htmlFor="gate-password" className="block text-sm font-semibold text-ink-teal">
+                  Password
+                </label>
+                {mode === 'login' && (
+                  <button type="button" onClick={goToForgot} className={linkButton}>
+                    Forgot password?
+                  </button>
+                )}
+              </div>
               <div className="relative">
                 <input
                   id="gate-password"
@@ -474,6 +616,152 @@ function GateDialog() {
               <p className="rounded-xl bg-vanilla px-3 py-2 text-xs leading-relaxed text-text-main">
                 Privacy: your university account is used for verification, but your identity is
                 not shown with your post. With Google, only your email address is used.
+              </p>
+            )}
+          </form>
+        )}
+
+        {/* ---------------- Step: forgot password (ask for the code) ---------------- */}
+        {step === 'forgot' && (
+          <form onSubmit={submitForgot} noValidate className="mt-4 space-y-4">
+            <p className="text-sm text-text-muted">
+              Enter the email of your account. We will send a 6-digit code to it.
+            </p>
+
+            <div>
+              <label htmlFor="gate-forgot-email" className="mb-1.5 block text-sm font-semibold text-ink-teal">
+                Email
+              </label>
+              <input
+                id="gate-forgot-email"
+                type="email"
+                autoComplete="email"
+                inputMode="email"
+                placeholder="you@students.university.edu"
+                value={email}
+                onChange={(event) => {
+                  setEmail(event.target.value)
+                  setError('')
+                }}
+                className={inputClass}
+                data-autofocus
+                autoFocus
+              />
+            </div>
+
+            {error && (
+              <p role="alert" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#D55E00]" aria-hidden="true" />
+                <span>{error}</span>
+              </p>
+            )}
+
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Please wait...' : 'Send reset code'}
+            </button>
+
+            <p className="text-center text-sm text-text-muted">
+              <button type="button" onClick={backToLogin} className={linkButton}>
+                Back to log in
+              </button>
+            </p>
+          </form>
+        )}
+
+        {/* ---------------- Step: reset password (code and new password) ---------------- */}
+        {step === 'reset' && (
+          <form onSubmit={submitReset} noValidate className="mt-4 space-y-4">
+            <p className="text-sm text-text-muted">
+              If <strong className="text-ink-teal">{email}</strong> has an account, a 6-digit code is on its way. It
+              expires in 10 minutes.
+            </p>
+
+            <div>
+              <label htmlFor="gate-reset-code" className="mb-1.5 block text-sm font-semibold text-ink-teal">
+                6-digit code
+              </label>
+              <input
+                id="gate-reset-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="000000"
+                value={code}
+                onChange={(event) => {
+                  setCode(event.target.value.replace(/\D/g, '').slice(0, 6))
+                  setError('')
+                }}
+                className={`${inputClass} text-center text-2xl font-semibold tracking-[0.5em]`}
+                data-autofocus
+                autoFocus
+              />
+            </div>
+
+            <div>
+              <label htmlFor="gate-reset-password" className="mb-1.5 block text-sm font-semibold text-ink-teal">
+                New password
+              </label>
+              <div className="relative">
+                <input
+                  id="gate-reset-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  placeholder="Create a strong password"
+                  value={password}
+                  maxLength={128}
+                  onChange={(event) => {
+                    setPassword(event.target.value)
+                    setError('')
+                  }}
+                  aria-describedby="gate-reset-rules"
+                  className={`${inputClass} pr-12`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((current) => !current)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-text-muted transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-deep-teal"
+                >
+                  {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+                </button>
+              </div>
+
+              <PasswordStrength id="gate-reset-rules" password={password} email={trimmedEmail} />
+            </div>
+
+            {info && (
+              <p role="status" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#0072B2]" aria-hidden="true" />
+                <span>{info}</span>
+              </p>
+            )}
+
+            {error && (
+              <p role="alert" className="flex items-start gap-2 text-sm text-text-main">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#D55E00]" aria-hidden="true" />
+                <span>{error}</span>
+              </p>
+            )}
+
+            <button type="submit" disabled={busy} className={primaryButton}>
+              {busy ? 'Updating...' : 'Update password'}
+            </button>
+
+            <div className="flex items-center justify-between gap-3">
+              <button type="button" onClick={resendReset} disabled={busy || cooldown > 0} className={linkButton}>
+                {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+              </button>
+              <button type="button" onClick={goToForgot} className={linkButton}>
+                Use a different email
+              </button>
+            </div>
+
+            {import.meta.env.DEV && (
+              <p className="rounded-xl bg-mist px-3 py-2 text-xs text-text-muted">
+                Development note: with no email service configured, the code is printed in the
+                server terminal.
               </p>
             )}
           </form>

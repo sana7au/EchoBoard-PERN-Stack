@@ -6,7 +6,7 @@ import { z } from 'zod'
 import pool from '../db/pool.js'
 import config from '../config/env.js'
 import { classifyEmail } from '../utils/emailRules.js'
-import { sendOtpEmail } from '../utils/mailer.js'
+import { sendOtpEmail, sendPasswordChangedEmail } from '../utils/mailer.js'
 import { requireAuth } from '../middleware/auth.js'
 import { OAuth2Client } from 'google-auth-library'
 import { checkPassword } from '../utils/password.js'
@@ -121,6 +121,15 @@ const verifySchema = z.object({
   email: z.string().min(1).max(254),
   code: z.string().trim().regex(/^\d{6}$/)
 })
+
+const resetSchema = z.object({
+  email: z.string().min(1).max(254),
+  code: z.string().trim().regex(/^\d{6}$/),
+  password: z.string().min(1).max(128)
+})
+
+// Password reset: at most this many reset codes per account per hour (each code allows 5 guesses)
+const MAX_RESET_CODES_PER_HOUR = 5
 
 // ---------------------------------------------------------------
 // POST /api/auth/check-email  (powers the live hint in the gate modal)
@@ -431,6 +440,181 @@ router.post('/login', async (req, res) => {
     })
   } catch (error) {
     console.error('Login failed:', error.message)
+    return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
+  }
+})
+
+// ---------------------------------------------------------------
+// POST /api/auth/forgot-password   body: { email }
+// Sends a 6-digit reset code to a verified account. The answer is always the same, whether the email has an
+// account or not, so nobody can use this route to find out who is registered.
+// A verified account always qualifies: an account made with Google can use a reset to add a password too.
+// ---------------------------------------------------------------
+router.post('/forgot-password', async (req, res) => {
+  const data = parseBody(emailOnlySchema, req.body, res)
+  if (!data) return
+
+  const { status, email } = classifyEmail(data.email)
+
+  if (status === 'invalid') {
+    return fail(res, 400, 'INVALID_EMAIL', 'Enter a valid email address.')
+  }
+
+  const reply = {
+    message: 'If this email has an account, we sent a 6-digit code to it.',
+    expiresInMinutes: config.otp.expiryMinutes,
+    resendAfterSeconds: config.otp.resendSeconds
+  }
+
+  try {
+    const found = await pool.query('SELECT id, is_verified FROM users WHERE email = $1', [email])
+    const user = found.rows[0]
+
+    // No account, or an account that never verified its email: same answer, nothing is sent
+    if (!user || !user.is_verified) {
+      await bcrypt.hash('000000', 8)
+      return res.json(reply)
+    }
+
+    // Too soon after the last code, or too many codes this hour: same answer, nothing is sent
+    const wait = await getCooldownSeconds(user.id, 'reset')
+
+    if (wait > 0) return res.json(reply)
+
+    const recent = await pool.query(
+      `SELECT COUNT(*)::int AS total
+       FROM otp_codes
+       WHERE user_id = $1 AND purpose = 'reset' AND created_at > NOW() - INTERVAL '1 hour'`,
+      [user.id]
+    )
+
+    if (recent.rows[0].total >= MAX_RESET_CODES_PER_HOUR) return res.json(reply)
+
+    const code = await issueOtp(pool, user.id, 'reset')
+
+    try {
+      await sendOtpEmail(email, code, config.otp.expiryMinutes, 'reset')
+    } catch (mailError) {
+      // Not reported to the browser: that would show that the account exists
+      console.error('Reset email failed:', mailError.message)
+    }
+
+    return res.json(reply)
+  } catch (error) {
+    console.error('Forgot password failed:', error.message)
+    return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
+  }
+})
+
+// ---------------------------------------------------------------
+// POST /api/auth/reset-password   body: { email, code, password }
+// Checks the code, then sets the new password. It does NOT sign the person in: they log in with the new password.
+// Every wrong, expired, used or unknown code gets the same answer (INVALID_CODE), so the answers reveal nothing.
+// The password rules are checked first, so a weak password does not use up one of the 5 attempts of the code.
+// All of it, the new password, the end of old sessions and the retired codes, happens in one transaction.
+// ---------------------------------------------------------------
+router.post('/reset-password', async (req, res) => {
+  const data = parseBody(resetSchema, req.body, res)
+  if (!data) return
+
+  const { status, email } = classifyEmail(data.email)
+
+  if (status === 'invalid') {
+    return fail(res, 400, 'INVALID_EMAIL', 'Enter a valid email address.')
+  }
+
+  const strength = checkPassword(data.password, email)
+
+  if (!strength.ok) {
+    return fail(res, 400, 'WEAK_PASSWORD', `Password is too weak. ${strength.problems[0]}`, {
+      field: 'password',
+      problems: strength.problems
+    })
+  }
+
+  const badCode = () =>
+    fail(res, 400, 'INVALID_CODE', 'That code is not correct or has expired. Request a new code if it keeps failing.')
+
+  try {
+    const found = await pool.query('SELECT id, password_hash FROM users WHERE email = $1 AND is_verified = TRUE', [email])
+    const user = found.rows[0]
+
+    if (!user) {
+      await bcrypt.compare(data.code, DUMMY_HASH)
+      return badCode()
+    }
+
+    const otpResult = await pool.query(
+      `SELECT id, code_hash
+       FROM otp_codes
+       WHERE user_id = $1 AND purpose = 'reset' AND used_at IS NULL AND expires_at > NOW() AND attempts < $2
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [user.id, config.otp.maxAttempts]
+    )
+
+    if (otpResult.rowCount === 0) {
+      await bcrypt.compare(data.code, DUMMY_HASH)
+      return badCode()
+    }
+
+    const otp = otpResult.rows[0]
+
+    // Count the attempt first, atomically, so parallel guesses cannot beat the limit
+    const bump = await pool.query(
+      `UPDATE otp_codes
+       SET attempts = attempts + 1
+       WHERE id = $1 AND used_at IS NULL AND attempts < $2 AND expires_at > NOW()
+       RETURNING attempts`,
+      [otp.id, config.otp.maxAttempts]
+    )
+
+    if (bump.rowCount === 0) return badCode()
+
+    if (!(await bcrypt.compare(data.code, otp.code_hash))) return badCode()
+
+    if (await bcrypt.compare(data.password, user.password_hash)) {
+      return fail(res, 400, 'SAME_PASSWORD', 'Choose a password that is different from your current one.')
+    }
+
+    const newHash = await bcrypt.hash(data.password, 10)
+    const client = await pool.connect()
+
+    try {
+      await client.query('BEGIN')
+
+      const used = await client.query('UPDATE otp_codes SET used_at = NOW() WHERE id = $1 AND used_at IS NULL RETURNING id', [
+        otp.id
+      ])
+
+      if (used.rowCount === 0) {
+        await client.query('ROLLBACK')
+        return badCode()
+      }
+
+      // password_changed_at ends every login made before this moment (see requireAuth)
+      await client.query('UPDATE users SET password_hash = $2, password_changed_at = NOW() WHERE id = $1', [
+        user.id,
+        newHash
+      ])
+
+      // No other open code of this account can be used any more
+      await client.query('UPDATE otp_codes SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [user.id])
+
+      await client.query('COMMIT')
+    } catch (transactionError) {
+      await client.query('ROLLBACK')
+      throw transactionError
+    } finally {
+      client.release()
+    }
+
+    // A notice for the owner of the mailbox. A failure here never undoes the reset.
+    sendPasswordChangedEmail(email).catch((mailError) => console.error('Password notice failed:', mailError.message))
+
+    return res.json({ message: 'Your password was updated. Log in with your new password.', email })
+  } catch (error) {
+    console.error('Reset password failed:', error.message)
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
   }
 })

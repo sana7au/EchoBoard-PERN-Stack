@@ -20,13 +20,19 @@ function getTransporter() {
   return transporter
 }
 
-export async function sendOtpEmail(to, code, expiryMinutes) {
+// purpose: 'register' (verify an email) or 'reset' (reset a password)
+export async function sendOtpEmail(to, code, expiryMinutes, purpose = 'register') {
   const transport = getTransporter()
+  const reset = purpose === 'reset'
 
   // Console fallback: no SMTP configured
   if (!transport) {
     console.log('')
-    console.log('==================== EchoBoard OTP (console fallback) ====================')
+    console.log(
+      reset
+        ? '============ EchoBoard PASSWORD RESET code (console fallback) ============'
+        : '==================== EchoBoard OTP (console fallback) ===================='
+    )
     console.log(`  To:    ${to}`)
     console.log(`  Code:  ${code}   (valid for ${expiryMinutes} minutes)`)
     console.log('==========================================================================')
@@ -34,17 +40,54 @@ export async function sendOtpEmail(to, code, expiryMinutes) {
     return { delivered: false, mode: 'console' }
   }
 
+  const subject = reset ? 'Your EchoBoard password reset code' : 'Your EchoBoard verification code'
+  const lead = reset ? 'Your password reset code is' : 'Your verification code is'
+  const ignore = reset
+    ? 'If you did not ask to reset your password, you can ignore this email. Your password stays the same.'
+    : 'If you did not request this, you can ignore this email.'
+
   await transport.sendMail({
     from: config.mail.from,
     to,
-    subject: 'Your EchoBoard verification code',
-    text: `Your EchoBoard verification code is ${code}. It expires in ${expiryMinutes} minutes. If you did not request this, you can ignore this email.`,
+    subject,
+    text: `${lead} ${code}. It expires in ${expiryMinutes} minutes. ${ignore}`,
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #faf7f0; color: #1f2d2b;">
         <h2 style="color: #0f766e; margin: 0 0 12px;">EchoBoard</h2>
-        <p>Your verification code is:</p>
+        <p>${lead}:</p>
         <p style="font-size: 32px; letter-spacing: 8px; font-weight: bold; color: #134e4a; margin: 16px 0;">${code}</p>
-        <p>It expires in ${expiryMinutes} minutes. If you did not request this, you can ignore this email.</p>
+        <p>It expires in ${expiryMinutes} minutes. ${ignore}</p>
+      </div>
+    `
+  })
+
+  return { delivered: true, mode: 'smtp' }
+}
+
+// Tells the owner of the mailbox that the password was just changed (so a change they did not make is noticed)
+export async function sendPasswordChangedEmail(to) {
+  const transport = getTransporter()
+
+  if (!transport) {
+    console.log('')
+    console.log(`  EchoBoard notice (console fallback): the password of ${to} was just changed.`)
+    console.log('')
+    return { delivered: false, mode: 'console' }
+  }
+
+  const text =
+    'The password of your EchoBoard account was just changed, and you were logged out on your other devices. ' +
+    'If this was not you, reset your password again right away.'
+
+  await transport.sendMail({
+    from: config.mail.from,
+    to,
+    subject: 'Your EchoBoard password was changed',
+    text,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #faf7f0; color: #1f2d2b;">
+        <h2 style="color: #0f766e; margin: 0 0 12px;">EchoBoard</h2>
+        <p>${text}</p>
       </div>
     `
   })

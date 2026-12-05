@@ -432,6 +432,10 @@ const FAQ_GROUPS = [
     title: 'Getting started',
     items: [
       {
+        q: 'What if I forget my password?',
+        a: 'Choose Forgot password? in the login window and enter your email. A 6 digit code is sent to it. Enter the code and a new password that meets the password rules. The code expires after 10 minutes and allows 5 attempts. After the reset, log in with the new password. Logins on other devices end. An account created with Google can use the same steps to set a password.'
+      },
+      {
         q: 'Who can post on EchoBoard?',
         a: 'Students with a verified university email. The domain must end in .edu or in .edu followed by a country code, such as .edu.pk. Other users can browse but cannot post, vote, report or say me too.'
       },

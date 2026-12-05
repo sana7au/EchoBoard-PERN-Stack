@@ -23,6 +23,7 @@ CREATE TABLE users (
   email          VARCHAR(255) NOT NULL UNIQUE,
   password_hash  TEXT         NOT NULL,
   google_sub     TEXT UNIQUE,
+  password_changed_at TIMESTAMPTZ,
   role           VARCHAR(20)  NOT NULL DEFAULT 'guest',
   department_id  UUID REFERENCES departments(id) ON DELETE SET NULL,
   is_verified    BOOLEAN      NOT NULL DEFAULT FALSE,
@@ -48,7 +49,7 @@ CREATE TABLE otp_codes (
   attempts    INTEGER     NOT NULL DEFAULT 0,
   used_at     TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT otp_purpose_check CHECK (purpose IN ('register', 'login', 'upgrade')),
+  CONSTRAINT otp_purpose_check CHECK (purpose IN ('register', 'login', 'upgrade', 'reset')),
   CONSTRAINT otp_attempts_check CHECK (attempts >= 0)
 );
 

@@ -28,7 +28,7 @@ export async function requireAuth(req, res, next) {
 
   try {
     const result = await pool.query(
-      `SELECT id, email, role, department_id, is_verified
+      `SELECT id, email, role, department_id, is_verified, password_changed_at
        FROM users
        WHERE id = $1`,
       [payload.sub]
@@ -36,6 +36,14 @@ export async function requireAuth(req, res, next) {
 
     if (result.rowCount === 0 || !result.rows[0].is_verified) {
       return unauthorized(res, 'INVALID_TOKEN', 'Invalid session. Please log in again.')
+    }
+
+    // A token made before the last password change is no longer valid (it was issued to someone who knew the old
+    // password). Compared in whole seconds, because a token only stores whole seconds.
+    const changedAt = result.rows[0].password_changed_at
+
+    if (changedAt && payload.iat < Math.floor(new Date(changedAt).getTime() / 1000)) {
+      return unauthorized(res, 'INVALID_TOKEN', 'Your password was changed. Please log in again.')
     }
 
     req.user = result.rows[0]
