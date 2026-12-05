@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { BadgeCheck, Eye, Info, KeyRound, Lock, X } from 'lucide-react'
+import { BadgeCheck, Eye, EyeOff, Info, KeyRound, Lock, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
 import { ApiError, api } from '../lib/api.js'
+import { checkPassword } from '../lib/password.js'
 import { useFocusTrap } from '../lib/useFocusTrap.js'
+import GoogleSignInButton from './GoogleSignInButton.jsx'
+import PasswordStrength from './PasswordStrength.jsx'
 
 const inputClass =
   'w-full rounded-xl border border-[#e7e1d3] bg-off-white px-4 py-3 text-text-main placeholder:text-text-muted/70 focus:border-deep-teal focus:outline-none focus:ring-2 focus:ring-bright-teal/60'
@@ -60,6 +63,7 @@ function GateDialog() {
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [code, setCode] = useState('')
   const [hint, setHint] = useState(null)
   const [error, setError] = useState('')
@@ -129,6 +133,7 @@ function GateDialog() {
     setMode((current) => (current === 'join' ? 'login' : 'join'))
     setError('')
     setInfo('')
+    setShowPassword(false)
   }
 
   // The account exists but the email was never verified: send a fresh code and go to the OTP step
@@ -169,9 +174,14 @@ function GateDialog() {
       return
     }
 
-    if (mode === 'join' && password.length < 8) {
-      setError('Password must be at least 8 characters.')
-      return
+    // Same rules as the server: the checklist under the field shows what is still missing
+    if (mode === 'join') {
+      const strength = checkPassword(password, cleanEmail)
+
+      if (!strength.ok) {
+        setError(`Choose a stronger password. ${strength.problems[0]}`)
+        return
+      }
     }
 
     setBusy(true)
@@ -241,7 +251,13 @@ function GateDialog() {
         body: { email: email.trim().toLowerCase(), code }
       })
 
-      finish(data.token, data.user)
+      // Registering by email does not sign the person in. The email is verified, now they log in with their password.
+      setMode('login')
+      setStep('email')
+      setPassword('')
+      setShowPassword(false)
+      setCode('')
+      setInfo(data.message || 'Your email is verified. Log in with your password to continue.')
     } catch (err) {
       if (!(err instanceof ApiError)) {
         setError('Something went wrong. Please try again.')
@@ -281,6 +297,30 @@ function GateDialog() {
         startCooldown(err.details.retryAfterSeconds)
       }
       setError(err.message || 'Something went wrong. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Sign in with Google: Google proved the mailbox, so there is no code and no second login.
+  // The server checks the Google token and the person is signed in at once (a pending action carries on).
+  const handleGoogle = async (credential) => {
+    if (busy) return
+
+    setBusy(true)
+    setError('')
+    setInfo('')
+
+    try {
+      const data = await api('/auth/google', {
+        method: 'POST',
+        auth: false,
+        body: { credential }
+      })
+
+      finish(data.token, data.user)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Google sign-in failed. Please try again.')
     } finally {
       setBusy(false)
     }
@@ -361,8 +401,7 @@ function GateDialog() {
                   setError('')
                 }}
                 className={inputClass}
-                data-autofocus
-                autoFocus
+                {...(email ? {} : { 'data-autofocus': true, autoFocus: true })}
               />
               <HintLine hint={currentHint} />
             </div>
@@ -374,19 +413,42 @@ function GateDialog() {
               >
                 Password
               </label>
-              <input
-                id="gate-password"
-                type="password"
-                autoComplete={mode === 'join' ? 'new-password' : 'current-password'}
-                placeholder={mode === 'join' ? 'At least 8 characters' : 'Your password'}
-                value={password}
-                onChange={(event) => {
-                  setPassword(event.target.value)
-                  setError('')
-                }}
-                className={inputClass}
-              />
+              <div className="relative">
+                <input
+                  id="gate-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={mode === 'join' ? 'new-password' : 'current-password'}
+                  placeholder={mode === 'join' ? 'Create a strong password' : 'Your password'}
+                  value={password}
+                  maxLength={128}
+                  onChange={(event) => {
+                    setPassword(event.target.value)
+                    setError('')
+                  }}
+                  aria-describedby={mode === 'join' ? 'gate-password-rules' : undefined}
+                  className={`${inputClass} pr-12`}
+                  {...(email ? { 'data-autofocus': true, autoFocus: true } : {})}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((current) => !current)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-text-muted transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-deep-teal"
+                >
+                  {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+                </button>
+              </div>
+
+              {mode === 'join' && <PasswordStrength id="gate-password-rules" password={password} email={trimmedEmail} />}
             </div>
+
+            {info && (
+              <p role="status" className="flex items-start gap-2 text-sm text-text-main">
+                <BadgeCheck size={16} className="mt-0.5 shrink-0" style={{ color: '#009E73' }} aria-hidden="true" />
+                <span>{info}</span>
+              </p>
+            )}
 
             {error && (
               <p role="alert" className="flex items-start gap-2 text-sm text-text-main">
@@ -399,6 +461,8 @@ function GateDialog() {
               {busy ? 'Please wait...' : mode === 'join' ? 'Send my code' : 'Log in'}
             </button>
 
+            <GoogleSignInButton text={mode === 'join' ? 'signup_with' : 'signin_with'} onCredential={handleGoogle} disabled={busy} />
+
             <p className="text-center text-sm text-text-muted">
               {mode === 'join' ? 'Already have an account? ' : 'New here? '}
               <button type="button" onClick={toggleMode} className={linkButton}>
@@ -409,7 +473,7 @@ function GateDialog() {
             {mode === 'join' && (
               <p className="rounded-xl bg-vanilla px-3 py-2 text-xs leading-relaxed text-text-main">
                 Privacy: your university account is used for verification, but your identity is
-                not shown with your post.
+                not shown with your post. With Google, only your email address is used.
               </p>
             )}
           </form>

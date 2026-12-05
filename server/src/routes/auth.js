@@ -8,8 +8,14 @@ import config from '../config/env.js'
 import { classifyEmail } from '../utils/emailRules.js'
 import { sendOtpEmail } from '../utils/mailer.js'
 import { requireAuth } from '../middleware/auth.js'
+import { OAuth2Client } from 'google-auth-library'
+import { checkPassword } from '../utils/password.js'
+import { findOrCreateGoogleUser } from '../utils/googleAccount.js'
 
 const router = Router()
+
+// Verifies Google ID tokens (signature, expiry, issuer and that the token was made for this app)
+const googleClient = config.google.clientId ? new OAuth2Client(config.google.clientId) : null
 
 // Used so a login for an unknown email takes about as long as a real one
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10)
@@ -23,7 +29,7 @@ function fail(res, status, code, message, extra = {}) {
 
 function validationMessage(issue) {
   const field = issue && issue.path ? issue.path[0] : ''
-  if (field === 'password') return 'Password must be 8 to 72 characters.'
+  if (field === 'password') return 'Enter your password.'
   if (field === 'code') return 'Enter the 6-digit code.'
   if (field === 'email') return 'Enter a valid email address.'
   return 'Invalid request.'
@@ -99,7 +105,7 @@ async function getCooldownSeconds(userId, purpose) {
 // ---------------------------------------------------------------
 const registerSchema = z.object({
   email: z.string().min(1).max(254),
-  password: z.string().min(8).max(72)
+  password: z.string().min(1).max(128)
 })
 
 const loginSchema = z.object({
@@ -143,6 +149,17 @@ router.post('/register', async (req, res) => {
 
   if (status === 'invalid') {
     return fail(res, 400, 'INVALID_EMAIL', 'Enter a valid email address.')
+  }
+
+  // Password strength: 8 to 72 characters, upper and lower case, a number, a symbol,
+  // not a common password and not the name part of the email
+  const strength = checkPassword(data.password, email)
+
+  if (!strength.ok) {
+    return fail(res, 400, 'WEAK_PASSWORD', `Password is too weak. ${strength.problems[0]}`, {
+      field: 'password',
+      problems: strength.problems
+    })
   }
 
   try {
@@ -315,12 +332,12 @@ router.post('/verify-otp', async (req, res) => {
       client.release()
     }
 
-    const verifiedUser = { ...user, is_verified: true }
-
+    // Registering by email does not sign the person in: they log in with their new password next.
+    // (Sign in with Google is different: Google proves the mailbox and the person is signed in at once.)
     return res.json({
-      message: 'Email verified. You are now signed in.',
-      token: signToken(verifiedUser),
-      user: formatUser(verifiedUser)
+      message: 'Email verified. Please log in to continue.',
+      email: user.email,
+      role: user.role
     })
   } catch (error) {
     console.error('Verify OTP failed:', error.message)
@@ -414,6 +431,60 @@ router.post('/login', async (req, res) => {
     })
   } catch (error) {
     console.error('Login failed:', error.message)
+    return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
+  }
+})
+
+// ---------------------------------------------------------------
+// GET /api/auth/providers  (tells the browser whether to show the Google button)
+// The Google client id is public by design, it only says which app the sign-in is for.
+// ---------------------------------------------------------------
+router.get('/providers', (req, res) => {
+  return res.json({ google: googleClient ? { clientId: config.google.clientId } : null })
+})
+
+// ---------------------------------------------------------------
+// POST /api/auth/google   body: { credential }
+// credential is the ID token Google gives the browser after the person picks a Google account.
+// A good token signs the person in straight away (no OTP, no second login): Google already proved the mailbox.
+// ---------------------------------------------------------------
+router.post('/google', async (req, res) => {
+  if (!googleClient) {
+    return fail(res, 503, 'GOOGLE_NOT_CONFIGURED', 'Sign in with Google is not set up on this server.')
+  }
+
+  const credential = req.body && typeof req.body.credential === 'string' ? req.body.credential : ''
+
+  if (!credential || credential.length > 4096) {
+    return fail(res, 400, 'VALIDATION_ERROR', 'The Google sign-in did not finish. Please try again.')
+  }
+
+  let payload
+
+  try {
+    const ticket = await googleClient.verifyIdToken({ idToken: credential, audience: config.google.clientId })
+    payload = ticket.getPayload()
+  } catch {
+    return fail(res, 401, 'GOOGLE_TOKEN_INVALID', 'Google sign-in failed. Please try again.')
+  }
+
+  if (!payload || !payload.sub || !payload.email || payload.email_verified !== true) {
+    return fail(res, 401, 'GOOGLE_EMAIL_UNVERIFIED', 'The email of this Google account is not verified.')
+  }
+
+  try {
+    const { user, isNewAccount } = await findOrCreateGoogleUser({ sub: payload.sub, email: payload.email })
+
+    return res.json({
+      token: signToken(user),
+      user: formatUser(user),
+      isNewAccount
+    })
+  } catch (error) {
+    if (error.code === 'INVALID_EMAIL') return fail(res, 400, 'INVALID_EMAIL', error.message)
+    if (error.code === 'GOOGLE_ACCOUNT_MISMATCH') return fail(res, 409, 'GOOGLE_ACCOUNT_MISMATCH', error.message)
+
+    console.error('Google sign-in failed:', error.message)
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
   }
 })

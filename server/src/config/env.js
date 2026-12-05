@@ -59,6 +59,10 @@ const config = {
     authWindowMs: 15 * 60 * 1000,
     authMax: toInt(process.env.AUTH_RATE_LIMIT_MAX, 100)
   },
+  // Sign in with Google (optional). Leave GOOGLE_CLIENT_ID empty to hide the Google button.
+  google: {
+    clientId: (process.env.GOOGLE_CLIENT_ID || '').trim()
+  },
   otp: {
     expiryMinutes: 10,
     maxAttempts: 5,
