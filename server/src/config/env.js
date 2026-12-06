@@ -73,7 +73,10 @@ const config = {
     port: toInt(process.env.SMTP_PORT, 587),
     user: process.env.SMTP_USER || '',
     pass: process.env.SMTP_PASS || '',
-    from: process.env.MAIL_FROM || 'EchoBoard <no-reply@echoboard.local>'
+    // Gmail and most providers only accept the address that signed in, so it is the default sender
+    from:
+      process.env.MAIL_FROM ||
+      (process.env.SMTP_USER ? `EchoBoard <${process.env.SMTP_USER}>` : 'EchoBoard <no-reply@echoboard.local>')
   },
   minGroupSize: toInt(process.env.MIN_GROUP_SIZE, 5),
   clusterThreshold: toFloat(process.env.CLUSTER_THRESHOLD, 0.35),

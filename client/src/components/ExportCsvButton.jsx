@@ -7,7 +7,7 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
 
 // The Export CSV button. It downloads the posts that match the current analytics filters.
 // A toast says how many posts are in the file and how many were left out (groups under the minimum size).
-export default function ExportCsvButton({ filters }) {
+export default function ExportCsvButton({ filters, format = 'csv' }) {
   const toast = useToast()
   const [busy, setBusy] = useState(false)
 
@@ -17,11 +17,11 @@ export default function ExportCsvButton({ filters }) {
     setBusy(true)
 
     try {
-      const result = await downloadCsv(filters)
+      const result = await downloadCsv(filters, format)
 
       let message =
         result.rows === 0
-          ? `Saved ${result.filename}, but no post matched, so it only has the header row.`
+          ? `Saved ${result.filename}, but no post matched the filters`
           : `Saved ${result.filename} with ${plural(result.rows, 'post')}.`
 
       if (result.hidden > 0) {
@@ -49,7 +49,7 @@ export default function ExportCsvButton({ filters }) {
       className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-deep-teal px-5 text-sm font-semibold text-white transition hover:bg-ink-teal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal disabled:cursor-wait disabled:opacity-70"
     >
       {busy ? <LoaderCircle size={16} aria-hidden="true" className="animate-spin" /> : <Download size={16} aria-hidden="true" />}
-      {busy ? 'Exporting...' : 'Export CSV'}
+      {busy ? 'Exporting...' : `Export ${format.toUpperCase()}`}
     </button>
   )
 }

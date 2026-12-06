@@ -21,14 +21,14 @@ function numberOf(response, name) {
  * Returns { filename, rows, hidden, minGroupSize, truncated, limit } so the page can say what happened.
  * Throws an ApiError (the same shape as api.js) when the server refuses.
  */
-export async function downloadCsv(filters) {
+export async function downloadCsv(filters, format = 'csv') {
   const query = filtersToQuery(filters)
   const token = tokenStore.get()
 
   let response
 
   try {
-    response = await fetch(`/api/staff/export.csv${query ? `?${query}` : ''}`, {
+      response = await fetch(`/api/staff/export.${format === 'pdf' ? 'pdf' : 'csv'}${query ? `?${query}` : ''}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {}
     })
   } catch {

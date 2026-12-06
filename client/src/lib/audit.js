@@ -1,4 +1,4 @@
-import { Ban, CircleAlert, CircleCheck, CircleX, Layers, ListChecks, MessageSquareText, Scissors, Users } from 'lucide-react'
+import { Ban, CircleAlert, CircleCheck, CircleX, Layers, ListChecks, Lock, MessageSquareText, Scissors, Trash2, Users } from 'lucide-react'
 import { CATEGORY_BY_VALUE } from './feed.js'
 import { ISSUE_STATUS_STYLES } from './issues.js'
 import { ROLE_STYLES } from './roles.js'
@@ -25,6 +25,8 @@ const ACTION_INFO = {
   split_issue: { label: 'Split an issue', icon: Scissors, color: '#0F766E', text: '#134e4a', tint: '#e6f6f4' },
   change_issue_status: { label: 'Changed issue status', icon: ListChecks, color: '#0072B2', text: '#005a8c', tint: '#e6f1f8' },
   post_response: { label: 'Posted an official response', icon: MessageSquareText, color: '#0072B2', text: '#005a8c', tint: '#e6f1f8' },
+  close_poll: { label: 'Closed a poll', icon: Lock, color: '#0072B2', text: '#005a8c', tint: '#e6f1f8' },
+  delete_poll: { label: 'Deleted a poll', icon: Trash2, color: '#D55E00', text: '#a84300', tint: '#fbece1' },
   change_user_role: { label: 'Changed a role', icon: Users, color: '#E69F00', text: '#7a5200', tint: '#fdf3dc' }
 }
 

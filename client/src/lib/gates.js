@@ -15,6 +15,7 @@ export const GATED_ACTIONS = {
   // Student actions
   post_feedback: { label: 'Post feedback', minRole: 'student' },
   my_posts: { label: 'View my posts', minRole: 'student' },
+  my_activity: { label: 'View my activity', minRole: 'student' },
   me_too: { label: 'Me too', minRole: 'student' },
   report_post: { label: 'Report a post', minRole: 'student' },
   vote_poll: { label: 'Vote in a poll', minRole: 'student' },

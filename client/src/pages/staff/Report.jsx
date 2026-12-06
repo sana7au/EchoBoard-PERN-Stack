@@ -99,6 +99,7 @@ function ReportBody() {
             Print or save as PDF
           </button>
           <ExportCsvButton filters={filters} />
+          <ExportCsvButton filters={filters} format="pdf" />
         </div>
 
         <p className="mt-2 text-xs text-text-muted">

@@ -16,6 +16,9 @@ import { authLimiter } from './middleware/rateLimit.js'
 import { notFound, errorHandler } from './middleware/errors.js'
 import adminRouter from './routes/admin.js'
 import homeRouter from './routes/home.js'
+import staffPollsRouter from './routes/staffPolls.js'
+import meRouter from './routes/me.js'
+import staffExportPdfRouter from './routes/staffExportPdf.js'
 
 const app = express()
 
@@ -74,11 +77,14 @@ app.get('/api/health', async (req, res) => {
 // Routes
 app.use('/api/auth', authLimiter, authRouter)
 app.use('/api/home', homeRouter)
+app.use('/api/me', meRouter)
 app.use('/api/posts', postsRouter)
 app.use('/api/polls', pollsRouter)
 app.use('/api/issues', issuesRouter)
 app.use('/api/notifications', notificationsRouter)
 app.use('/api/staff/analytics', analyticsRouter)
+app.use('/api/staff/polls', staffPollsRouter)
+app.use('/api/staff', staffExportPdfRouter)
 app.use('/api/staff', adminRouter)
 app.use('/api/staff', staffRouter)
 app.use('/api', mapRouter)

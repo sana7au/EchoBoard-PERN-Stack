@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { Bell, LogOut, Menu as MenuIcon, Search, ShieldCheck, User as UserIcon } from 'lucide-react'
+import { Bell, LogOut, Menu as MenuIcon, Search, Settings, ShieldCheck, User as UserIcon } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useNotifications } from '../context/NotificationsContext.jsx'
 import { ROLE_LABELS } from '../lib/gates.js'
@@ -67,6 +67,10 @@ function AvatarMenu() {
               <Link to="/notifications" onClick={() => setOpen(false)} className={dropdownItem}>
                 <Bell size={16} aria-hidden="true" />
                 Notifications
+              </Link>
+              <Link to="/account" onClick={() => setOpen(false)} className={dropdownItem}>
+                <Settings size={16} aria-hidden="true" />
+                Account
               </Link>
 
               {user.role === 'guest' && (

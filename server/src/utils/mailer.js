@@ -9,15 +9,41 @@ function getTransporter() {
   }
 
   if (!transporter) {
-    transporter = nodemailer.createTransport({
+      transporter = nodemailer.createTransport({
       host: config.mail.host,
       port: config.mail.port,
+      // Port 465 starts encrypted. Port 587 starts plain and upgrades with STARTTLS (nodemailer does this itself).
       secure: config.mail.port === 465,
-      auth: config.mail.user ? { user: config.mail.user, pass: config.mail.pass } : undefined
+      auth: config.mail.user ? { user: config.mail.user, pass: config.mail.pass } : undefined,
+      // A blocked port or a wrong host fails in seconds instead of hanging the sign-up request
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000
     })
   }
 
   return transporter
+}
+
+// Checks the SMTP settings without sending anything: connects and logs in.
+// Used by `npm run mail:check`. Returns { configured, ok, message, code }.
+export async function verifyMailer() {
+  const transport = getTransporter()
+
+  if (!transport) {
+    return {
+      configured: false,
+      ok: false,
+      message: 'SMTP_HOST is empty, so OTP codes are printed in the server terminal (console fallback).'
+    }
+  }
+
+  try {
+    await transport.verify()
+    return { configured: true, ok: true, message: 'Connected and logged in to the SMTP server.' }
+  } catch (error) {
+    return { configured: true, ok: false, message: error.message, code: error.code }
+  }
 }
 
 // purpose: 'register' (verify an email) or 'reset' (reset a password)

@@ -23,6 +23,9 @@ import Analytics from './pages/staff/Analytics.jsx'
 import Users from './pages/staff/Users.jsx'
 import Audit from './pages/staff/Audit.jsx'
 import Report from './pages/staff/Report.jsx'
+import ManagePolls from './pages/staff/ManagePolls.jsx'
+import MyActivity from './pages/MyActivity.jsx'
+import Account from './pages/Account.jsx'
 import { HowItWorks, Privacy, Faq } from './pages/About.jsx'
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
@@ -46,6 +49,8 @@ const REAL_PAGES = new Set([
   '/staff/analytics',
   '/staff/users',
   '/staff/audit',
+  '/staff/polls',
+  '/me/activity',
   '/about',
   '/about/privacy',
   '/about/faq'
@@ -87,6 +92,8 @@ export default function App() {
           <Route path="/map/buildings" element={<BuildingList />} />
           <Route path="/map/near-me" element={<NearMe />} />
           <Route path="/notifications" element={<Notifications />} />
+          <Route path="/me/activity" element={<MyActivity />} />
+          <Route path="/account" element={<Account />} />
           <Route path="/issues" element={<Issues />} />
           <Route path="/issues/in-progress" element={<Issues />} />
           <Route path="/issues/fixes" element={<Issues />} />
@@ -105,6 +112,7 @@ export default function App() {
             <Route path="/staff/analytics/report" element={<Report />} />
             <Route path="/staff/users" element={<Users />} />
             <Route path="/staff/audit" element={<Audit />} />
+            <Route path="/staff/polls" element={<ManagePolls />} />
             {STAFF_PLACEHOLDERS.map(placeholderRoute)}
           </Route>
         </Route>

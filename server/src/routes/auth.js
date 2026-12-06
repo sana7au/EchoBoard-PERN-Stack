@@ -8,6 +8,7 @@ import config from '../config/env.js'
 import { classifyEmail } from '../utils/emailRules.js'
 import { sendOtpEmail, sendPasswordChangedEmail } from '../utils/mailer.js'
 import { requireAuth } from '../middleware/auth.js'
+import { activityHash, authorHash } from '../utils/hmac.js'
 import { OAuth2Client } from 'google-auth-library'
 import { checkPassword } from '../utils/password.js'
 import { findOrCreateGoogleUser } from '../utils/googleAccount.js'
@@ -678,6 +679,79 @@ router.post('/google', async (req, res) => {
 // ---------------------------------------------------------------
 router.get('/me', requireAuth, (req, res) => {
   return res.json({ user: formatUser(req.user) })
+})
+
+// ---------------------------------------------------------------
+// DELETE /api/auth/account   body: { confirmEmail }
+// Deletes the signed-in person's account (plan Section 8: account deletion).
+//   - The account row goes, and its OTP codes go with it (ON DELETE CASCADE).
+//   - Their notifications go (they are stored under the activity hash, so they are found and removed that way).
+//   - Their posts, me-toos and votes STAY. They hold no link to the account, so after the deletion nobody can
+//     connect them to anybody. Staff history (audit rows, polls, responses) keeps its rows with the staff id blanked.
+// The person must type their own email to confirm. The last admin cannot delete the account, because nobody
+// could manage the system afterwards. A banned account cannot be deleted, so a ban cannot be dodged by deleting.
+// ---------------------------------------------------------------
+const deleteAccountSchema = z.object({
+  confirmEmail: z.string().min(1).max(254)
+})
+
+router.delete('/account', requireAuth, async (req, res) => {
+  const data = parseBody(deleteAccountSchema, req.body, res)
+  if (!data) return
+
+  if (data.confirmEmail.trim().toLowerCase() !== String(req.user.email).toLowerCase()) {
+    return fail(res, 400, 'CONFIRMATION_MISMATCH', 'Type your account email exactly to confirm.', {
+      field: 'confirmEmail'
+    })
+  }
+
+  const client = await pool.connect()
+
+  try {
+    await client.query('BEGIN')
+
+    // Lock the row so two deletions (or a role change) at the same moment cannot disagree
+    const locked = await client.query('SELECT id, role FROM users WHERE id = $1 FOR UPDATE', [req.user.id])
+
+    if (locked.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return fail(res, 401, 'INVALID_TOKEN', 'Invalid session. Please log in again.')
+    }
+
+    const banned = await client.query('SELECT 1 FROM banned_pseudonyms WHERE author_hash = $1', [
+      authorHash(req.user.id)
+    ])
+
+    if (banned.rowCount > 0) {
+      await client.query('ROLLBACK')
+      return fail(res, 403, 'BANNED', 'This account is restricted, so it cannot be deleted.')
+    }
+
+    if (locked.rows[0].role === 'admin') {
+      const others = await client.query(
+        `SELECT COUNT(*)::int AS total FROM users WHERE role = 'admin' AND is_verified = TRUE AND id <> $1`,
+        [req.user.id]
+      )
+
+      if (others.rows[0].total === 0) {
+        await client.query('ROLLBACK')
+        return fail(res, 409, 'LAST_ADMIN', 'You are the only admin. Make another admin first, then delete this account.')
+      }
+    }
+
+    await client.query('DELETE FROM notifications WHERE recipient_hash = $1', [activityHash(req.user.id)])
+    await client.query('DELETE FROM users WHERE id = $1', [req.user.id])
+
+    await client.query('COMMIT')
+
+    return res.json({ message: 'Your account was deleted. Your posts stay, and nothing links them to you.' })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Delete account failed:', error.message)
+    return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
+  } finally {
+    client.release()
+  }
 })
 
 export default router

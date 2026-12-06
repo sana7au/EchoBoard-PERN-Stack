@@ -19,6 +19,15 @@ const secondaryButton =
 const linkButton =
   'text-sm font-semibold text-deep-teal underline underline-offset-4 hover:text-ink-teal disabled:cursor-not-allowed disabled:opacity-50 disabled:no-underline'
 
+// How long a code stays valid. Keep in step with otp.expiryMinutes in server/src/config/env.js
+const OTP_MINUTES = 10
+
+function formatClock(totalSeconds) {
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
 // Live hint under the email field: always an icon plus a text label, never color alone
 const HINT_STYLES = {
   student: { Icon: BadgeCheck, color: '#009E73' },
@@ -70,6 +79,8 @@ function GateDialog() {
   const [info, setInfo] = useState('')
   const [busy, setBusy] = useState(false)
   const [cooldown, setCooldown] = useState(0)
+  const [expiresAt, setExpiresAt] = useState(0) // when the newest code stops working (0 = no code sent yet)
+  const [clock, setClock] = useState(() => Date.now())
 
   // Live email hint: waits 400 ms after typing stops, then asks the server
   useEffect(() => {
@@ -105,10 +116,36 @@ function GateDialog() {
     return () => clearTimeout(timer)
   }, [cooldown])
 
+  // Code expiry countdown: ticks once a second and stops by itself when the code has expired
+useEffect(() => {
+  if (expiresAt <= 0) return undefined
+
+  const timer = setInterval(() => {
+    const current = Date.now()
+    setClock(current)
+    if (current >= expiresAt) clearInterval(timer)
+  }, 1000)
+
+  return () => clearInterval(timer)
+}, [expiresAt])
+
+const secondsToExpire = expiresAt > 0 ? Math.max(0, Math.ceil((expiresAt - clock) / 1000)) : null
+const expiryText =
+  secondsToExpire === null
+    ? `It expires in ${OTP_MINUTES} minutes.`
+    : secondsToExpire > 0
+      ? `It expires in ${formatClock(secondsToExpire)}.`
+      : 'This code has expired. Press Resend code to get a new one.'
+
   const trimmedEmail = email.trim()
   const currentHint = trimmedEmail && hint && hint.for === trimmedEmail ? hint : null
 
-  const startCooldown = (seconds) => setCooldown(Math.max(0, Number(seconds) || 0))
+  // Called every time a code was just sent: starts the resend countdown and the expiry countdown
+const startCooldown = (seconds) => {
+  setCooldown(Math.max(0, Number(seconds) || 0))
+  setClock(Date.now())
+  setExpiresAt(Date.now() + OTP_MINUTES * 60 * 1000)
+}
 
   const finish = (token, nextUser) => {
     const outcome = completeAuth(token, nextUser)
@@ -672,8 +709,8 @@ function GateDialog() {
         {step === 'reset' && (
           <form onSubmit={submitReset} noValidate className="mt-4 space-y-4">
             <p className="text-sm text-text-muted">
-              If <strong className="text-ink-teal">{email}</strong> has an account, a 6-digit code is on its way. It
-              expires in 10 minutes.
+              If <strong className="text-ink-teal">{email}</strong> has an account, a 6-digit code is on its way.{' '}
+              {expiryText}
             </p>
 
             <div>
@@ -771,8 +808,8 @@ function GateDialog() {
         {step === 'otp' && (
           <form onSubmit={submitCode} noValidate className="mt-4 space-y-4">
             <p className="text-sm text-text-muted">
-              Enter the 6-digit code sent to <strong className="text-ink-teal">{email}</strong>. It
-              expires in 10 minutes.
+              Enter the 6-digit code sent to <strong className="text-ink-teal">{email} </strong>.{' '}
+              {expiryText}
             </p>
 
             <div>

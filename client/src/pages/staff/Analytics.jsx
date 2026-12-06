@@ -83,7 +83,8 @@ export default function Analytics() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <ExportCsvButton filters={filters} />
+        <ExportCsvButton filters={filters} />
+        <ExportCsvButton filters={filters} format="pdf" />
           <Link
             to={{ pathname: '/staff/analytics/report', search: reportQuery ? `?${reportQuery}` : '' }}
             className="inline-flex h-11 items-center gap-2 rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"

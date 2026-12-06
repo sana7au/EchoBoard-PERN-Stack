@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Bell, ChevronDown, LogOut, X } from 'lucide-react'
+import { Bell, ChevronDown, LogOut, Settings, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useNotifications } from '../context/NotificationsContext.jsx'
 import { ROLE_LABELS, gateStatus } from '../lib/gates.js'
@@ -151,6 +151,14 @@ export default function MobileDrawer({ menus, onClose }) {
                   )}
                 </Link>
               )}
+              <Link
+                to="/account"
+                onClick={onClose}
+                className="flex w-full items-center justify-center gap-2 rounded-full border-2 border-deep-teal bg-white px-4 py-2.5 text-sm font-semibold text-deep-teal hover:bg-mist"
+              >
+                <Settings size={16} aria-hidden="true" />
+                Account
+              </Link>
               <button
                 type="button"
                 onClick={() => {
