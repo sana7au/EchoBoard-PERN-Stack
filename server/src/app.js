@@ -19,6 +19,7 @@ import homeRouter from './routes/home.js'
 import staffPollsRouter from './routes/staffPolls.js'
 import meRouter from './routes/me.js'
 import staffExportPdfRouter from './routes/staffExportPdf.js'
+import searchRouter from './routes/search.js'
 
 const app = express()
 
@@ -77,6 +78,7 @@ app.get('/api/health', async (req, res) => {
 // Routes
 app.use('/api/auth', authLimiter, authRouter)
 app.use('/api/home', homeRouter)
+app.use('/api/search', searchRouter)
 app.use('/api/me', meRouter)
 app.use('/api/posts', postsRouter)
 app.use('/api/polls', pollsRouter)

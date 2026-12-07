@@ -7,6 +7,7 @@ import { ROLE_LABELS } from '../lib/gates.js'
 import { getMenus } from '../lib/menu.js'
 import MegaMenu from './MegaMenu.jsx'
 import MobileDrawer from './MobileDrawer.jsx'
+import GlobalSearch from './GlobalSearch.jsx'
 
 const iconButton =
   'relative flex h-10 w-10 items-center justify-center rounded-full text-ink-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-deep-teal'
@@ -114,6 +115,7 @@ export default function Navbar({ transparentAtTop = false }) {
   const location = useLocation()
   const [scrolled, setScrolled] = useState(() => window.scrollY > 24)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
 
   const menus = getMenus(user)
   const { unreadCount } = useNotifications()
@@ -124,6 +126,26 @@ export default function Navbar({ transparentAtTop = false }) {
     window.addEventListener('scroll', onScroll, { passive: true })
     return () => window.removeEventListener('scroll', onScroll)
   }, [])
+
+// Open search with / (when not typing in a field) or Ctrl+K / Cmd+K
+useEffect(() => {
+  const onKeyDown = (event) => {
+    const target = event.target
+    const typing =
+      target instanceof HTMLElement &&
+      (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+    const slash = event.key === '/' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey
+    const combo = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k'
+
+    if (slash || combo) {
+      event.preventDefault()
+      setSearchOpen(true)
+    }
+  }
+
+  document.addEventListener('keydown', onKeyDown)
+  return () => document.removeEventListener('keydown', onKeyDown)
+}, [])
 
   // Close the drawer after navigating
   useEffect(() => {
@@ -176,9 +198,15 @@ export default function Navbar({ transparentAtTop = false }) {
 
           {/* Right: search and account */}
           <div className="ml-auto flex items-center gap-1.5">
-            <Link to="/feedback" aria-label="Search feedback" className={iconButton}>
+            <button
+              type="button"
+              aria-label="Search EchoBoard"
+              title="Search (press /)"
+              onClick={() => setSearchOpen(true)}
+              className={iconButton}
+            >
               <Search size={20} aria-hidden="true" />
-            </Link>
+            </button>
 
             <div className="hidden items-center gap-1.5 min-[900px]:flex">
               {user ? (
@@ -227,6 +255,7 @@ export default function Navbar({ transparentAtTop = false }) {
 
       {/* The drawer sits outside the header on purpose: a blurred header would trap fixed children */}
       {drawerOpen && <MobileDrawer menus={menus} onClose={() => setDrawerOpen(false)} />}
+      {searchOpen && <GlobalSearch onClose={() => setSearchOpen(false)} />}
     </>
   )
 }

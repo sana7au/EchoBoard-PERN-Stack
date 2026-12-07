@@ -5,6 +5,7 @@ import { api } from '../lib/api.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useToast } from '../components/Toast.jsx'
 import { ROLE_LABELS } from '../lib/gates.js'
+import { resetGuide } from '../lib/gettingStarted.js'
 
 // Account page: who is signed in, and the delete-account option (plan Section 8).
 // The server does the real work in DELETE /api/auth/account. The person has to type their own email to confirm.
@@ -80,6 +81,22 @@ export default function Account() {
               <h2 className="font-heading text-xl font-bold text-ink-teal">Signed in as</h2>
               <p className="mt-2 break-all text-sm font-semibold text-text-main">{user.email}</p>
               <p className="mt-1 text-sm text-text-muted">{ROLE_LABELS[user.role]}</p>
+            </section>
+
+            <section aria-label="Getting started guide" className="lp-card p-5">
+              <h2 className="font-heading text-xl font-bold text-ink-teal">Getting started guide</h2>
+              <p className="mt-1 text-sm text-text-muted">Show the short how-to card on Home again.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  resetGuide(user.id)
+                  toast('The guide is back on your Home page.', 'success')
+                  navigate('/home')
+                }}
+                className="mt-3 inline-flex h-11 items-center justify-center rounded-full border-2 border-deep-teal bg-white px-5 text-sm font-semibold text-deep-teal transition hover:bg-mist focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-bright-teal"
+              >
+                Show the guide again
+              </button>
             </section>
 
             <section aria-label="Delete account" className="lp-card border-2 border-[#D55E00]/40 p-5">

@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import Landing from './pages/Landing.jsx'
 import Home from './pages/Home.jsx'
 import Feedback from './pages/Feedback.jsx'
@@ -26,6 +26,8 @@ import Report from './pages/staff/Report.jsx'
 import ManagePolls from './pages/staff/ManagePolls.jsx'
 import MyActivity from './pages/MyActivity.jsx'
 import Account from './pages/Account.jsx'
+import NotFound from './pages/NotFound.jsx'
+import ErrorBoundary from './components/ErrorBoundary.jsx'
 import { HowItWorks, Privacy, Faq } from './pages/About.jsx'
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
@@ -72,8 +74,10 @@ function placeholderRoute(page) {
 }
 
 export default function App() {
+  const location = useLocation()
+
   return (
-    <>
+    <ErrorBoundary resetKey={location.pathname}>
       <Routes>
         <Route path="/" element={<Landing />} />
 
@@ -105,7 +109,6 @@ export default function App() {
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
           {/* Staff Console: one layout checks the role for every page inside it */}
-          <Route path="/staff" element={<Navigate to="/staff/moderation" replace />} />
           <Route element={<StaffLayout />}>
             <Route path="/staff/moderation" element={<Moderation />} />
             <Route path="/staff/analytics" element={<Analytics />} />
@@ -115,12 +118,13 @@ export default function App() {
             <Route path="/staff/polls" element={<ManagePolls />} />
             {STAFF_PLACEHOLDERS.map(placeholderRoute)}
           </Route>
-        </Route>
 
-        <Route path="*" element={<Navigate to="/" replace />} />
+          {/* Any other address: the 404 page, inside the normal layout */}
+          <Route path="*" element={<NotFound />} />
+        </Route>
       </Routes>
 
       <AuthGateModal />
-    </>
+    </ErrorBoundary>
   )
 }

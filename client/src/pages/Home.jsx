@@ -27,6 +27,7 @@ import { useHomeOverview } from '../lib/useHome.js'
 import { usePolls } from '../lib/usePolls.js'
 import { useTicker } from '../lib/useTicker.js'
 import CountUp from '../components/CountUp.jsx'
+import GettingStarted from '../components/GettingStarted.jsx'
 import PollCard, { PollCardSkeleton } from '../components/PollCard.jsx'
 import SentimentChip from '../components/SentimentChip.jsx'
 import StatusBadge from '../components/StatusBadge.jsx'
@@ -689,6 +690,8 @@ export default function Home() {
   return (
     <main className="lp-page-in mx-auto max-w-300 px-5 py-8 sm:py-10">
       <Welcome data={data} />
+
+      <GettingStarted />
 
       {failed && (
         <div className="mt-8 space-y-8">
