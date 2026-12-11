@@ -1,12 +1,16 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import { Building, Department, Post, PostReport, PostVote } from '../db/models.js'
 import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 import { attachViewer, checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { cleanText, findBannedWords, maskPersonalDetails } from '../utils/mask.js'
 import { scorePost } from '../utils/sentiment.js'
 import { queueClustering, refreshClustersOfPosts } from '../utils/clusterPost.js'
+import { withLock } from '../utils/mutex.js'
+import { similarity } from '../utils/trigram.js'
 
 const router = Router()
 
@@ -113,21 +117,18 @@ function formatPost(row) {
   }
 }
 
-const RETURNING_COLUMNS =
-  'id, category, target, rating, content, status, sentiment_label, building_id, floor, room, editable_until, created_at'
-
 // ---------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------
 
 // The department the feedback is ABOUT. Never the author's own department (that would leak identity).
 // 1) a course code in the target (CS-332 becomes CS), 2) the building's department, 3) none.
-async function resolveDepartmentId(db, target, building) {
+async function resolveDepartmentId(target, building) {
   const match = /^\s*([A-Za-z]{2,5})[-\s]?\d{2,4}/.exec(target)
 
   if (match) {
-    const result = await db.query('SELECT id FROM departments WHERE code = $1', [match[1].toUpperCase()])
-    if (result.rowCount > 0) return result.rows[0].id
+    const department = await Department.findOne({ attributes: ['id'], where: { code: match[1].toUpperCase() }, raw: true })
+    if (department) return department.id
   }
 
   if (building && building.department_id) {
@@ -143,22 +144,20 @@ function holdReasonFor(words) {
 
 // Finds the caller's own post and checks the edit window. Others' posts look like they do not exist.
 async function loadEditablePost(postId, authorHash) {
-  const result = await pool.query(
-    `SELECT id, status, hold_reason, content, target, rating, building_id, department_id,
-            sentiment_label, sentiment_score,
-            (editable_until <= NOW()) AS window_closed
-     FROM posts
-     WHERE id = $1 AND author_hash = $2 AND status IN ('published', 'held')`,
-    [postId, authorHash]
-  )
+  const post = await Post.findOne({
+    attributes: [
+      'id', 'status', 'hold_reason', 'content', 'target', 'rating', 'building_id', 'department_id',
+      'sentiment_label', 'sentiment_score', 'editable_until'
+    ],
+    where: { id: postId, author_hash: authorHash, status: { [Op.in]: ['published', 'held'] } },
+    raw: true
+  })
 
-  if (result.rowCount === 0) {
+  if (!post) {
     throw new AppError(404, 'NOT_FOUND', 'Post not found.')
   }
 
-  const post = result.rows[0]
-
-  if (post.window_closed) {
+  if (new Date(post.editable_until) <= new Date()) {
     throw new AppError(
       403,
       'EDIT_WINDOW_CLOSED',
@@ -171,11 +170,11 @@ async function loadEditablePost(postId, authorHash) {
 
 // ---------------------------------------------------------------
 // Feed (H9). GET /api/posts and GET /api/posts/:id are public, so visitors and guests can browse.
-// Only published posts are ever returned, and author_hash is never selected.
+// Only published posts are ever returned, and author_hash is never sent out.
 // ---------------------------------------------------------------
 const SENTIMENTS = ['positive', 'neutral', 'negative']
 const SORTS = ['newest', 'oldest', 'top']
-const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?[+-]\d{2}(:\d{2})?$/
+const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const MAX_INT = 2147483647
 
 const feedSchema = z.object({
@@ -203,13 +202,13 @@ function parseFeedQuery(query) {
   return validate(feedSchema, raw)
 }
 
-// The cursor is the sort position of the last row, packed as opaque text. The timestamp is kept as
-// PostgreSQL text so microseconds survive the round trip (a JavaScript Date would round them).
+// The cursor is the sort position of the last row, packed as opaque text. The timestamp is an ISO string:
+// every created_at is written by the app with millisecond precision, so it survives the round trip exactly.
 function encodeCursor(sort, row) {
-  const payload = { s: sort, t: row.cursor_ts, i: row.id }
+  const payload = { s: sort, t: new Date(row.created_at).toISOString(), i: row.id }
 
   if (sort === 'top') {
-    payload.u = row.upvotes
+    payload.u = row.upvote_count
   }
 
   return Buffer.from(JSON.stringify(payload)).toString('base64url')
@@ -246,30 +245,36 @@ function decodeCursor(text, sort) {
   return payload
 }
 
-// What a feed card needs. The me-too count is counted from post_votes only for the rows that are returned.
-// supported / mine / reported are only ever true for the signed-in viewer's own hashes (null for visitors),
-// and the hashes themselves are never sent to the client.
-function feedSelect(activityRef, authorRef) {
-  return `
-  SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label,
-         p.floor, p.room, p.building_id, b.name AS building_name,
-         p.created_at, p.created_at::text AS cursor_ts,
-         u.upvotes, u.supported,
-         COALESCE(p.author_hash = ${authorRef}::text, FALSE) AS mine,
-         (${authorRef}::text IS NOT NULL AND EXISTS (
-            SELECT 1 FROM post_reports r WHERE r.post_id = p.id AND r.reporter_hash = ${authorRef}::text
-         )) AS reported
-  FROM posts p
-  LEFT JOIN buildings b ON b.id = p.building_id
-  LEFT JOIN LATERAL (
-    SELECT COUNT(*)::int AS upvotes,
-           COALESCE(BOOL_OR(v.activity_hash = ${activityRef}::text), FALSE) AS supported
-    FROM post_votes v
-    WHERE v.post_id = p.id
-  ) u ON TRUE`
+// Which of these posts the signed-in viewer already supported or reported. Visitors have nothing marked.
+// The hashes are only used inside these two lookups and are never sent to the client.
+async function viewerMarks(viewer, rows) {
+  const marks = { supported: new Set(), reported: new Set() }
+
+  if (!viewer || rows.length === 0) return marks
+
+  const ids = rows.map((row) => row.id)
+
+  const [votes, reports] = await Promise.all([
+    PostVote.findAll({ attributes: ['post_id'], where: { post_id: { [Op.in]: ids }, activity_hash: viewer.activityHash }, raw: true }),
+    PostReport.findAll({ attributes: ['post_id'], where: { post_id: { [Op.in]: ids }, reporter_hash: viewer.authorHash }, raw: true })
+  ])
+
+  votes.forEach((row) => marks.supported.add(row.post_id))
+  reports.forEach((row) => marks.reported.add(row.post_id))
+
+  return marks
 }
 
-function formatFeedPost(row) {
+const FEED_COLUMNS = [
+  'id', 'author_hash', 'category', 'target', 'rating', 'content', 'sentiment_label',
+  'floor', 'room', 'building_id', 'created_at', 'upvote_count'
+]
+
+const withBuildingName = { model: Building, as: 'building', attributes: ['name'], required: false }
+
+// What a feed card needs. mine / supported / reported are only ever true for the signed-in viewer
+// (false for visitors), and author_hash is used only to work out "mine", never sent out.
+function formatFeedPost(row, viewer, marks) {
   return {
     id: row.id,
     category: row.category,
@@ -277,12 +282,12 @@ function formatFeedPost(row) {
     rating: row.rating,
     content: row.content,
     sentiment: row.sentiment_label,
-    upvotes: row.upvotes,
-    supported: row.supported,
-    mine: row.mine,
-    reported: row.reported,
+    upvotes: row.upvote_count,
+    supported: marks.supported.has(row.id),
+    mine: Boolean(viewer) && row.author_hash === viewer.authorHash,
+    reported: marks.reported.has(row.id),
     buildingId: row.building_id,
-    buildingName: row.building_name,
+    buildingName: row.building ? row.building.name : null,
     floor: row.floor,
     room: row.room,
     createdAt: row.created_at
@@ -299,68 +304,65 @@ router.get('/', attachViewer, async (req, res) => {
   const query = parseFeedQuery(req.query)
   const cursor = query.cursor ? decodeCursor(query.cursor, query.sort) : null
 
-  const params = []
-  const add = (value) => {
-    params.push(value)
-    return `$${params.length}`
-  }
+  const conditions = [{ status: 'published' }]
 
-  const activityRef = add(req.viewer ? req.viewer.activityHash : null)
-  const authorRef = add(req.viewer ? req.viewer.authorHash : null)
-
-  const where = [`p.status = 'published'`]
-
-  if (query.category) where.push(`p.category = ${add(query.category)}`)
-  if (query.sentiment) where.push(`p.sentiment_label = ${add(query.sentiment)}`)
-  if (query.buildingId) where.push(`p.building_id = ${add(query.buildingId)}`)
+  if (query.category) conditions.push({ category: query.category })
+  if (query.sentiment) conditions.push({ sentiment_label: query.sentiment })
+  if (query.buildingId) conditions.push({ building_id: query.buildingId })
 
   if (query.q) {
     // Escape LIKE wildcards so a search for 50% or a_b is treated as plain text
     const pattern = `%${query.q.replace(/[\\%_]/g, '\\$&')}%`
-    const ref = add(pattern)
-    where.push(`(p.content ILIKE ${ref} OR p.target ILIKE ${ref})`)
+    conditions.push({ [Op.or]: [{ content: { [Op.iLike]: pattern } }, { target: { [Op.iLike]: pattern } }] })
   }
 
-  let orderBy
+  let order
 
   if (query.sort === 'oldest') {
-    orderBy = 'p.created_at ASC, p.id ASC'
+    order = [['created_at', 'ASC'], ['id', 'ASC']]
 
     if (cursor) {
-      where.push(`(p.created_at, p.id) > (${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`)
+      const at = new Date(cursor.t)
+      conditions.push({ [Op.or]: [{ created_at: { [Op.gt]: at } }, { created_at: at, id: { [Op.gt]: cursor.i } }] })
     }
   } else if (query.sort === 'top') {
-    orderBy = 'u.upvotes DESC, p.created_at DESC, p.id DESC'
+    order = [['upvote_count', 'DESC'], ['created_at', 'DESC'], ['id', 'DESC']]
 
     if (cursor) {
-      where.push(
-        `(u.upvotes, p.created_at, p.id) < (${add(cursor.u)}::int, ${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`
-      )
+      const at = new Date(cursor.t)
+      conditions.push({
+        [Op.or]: [
+          { upvote_count: { [Op.lt]: cursor.u } },
+          { upvote_count: cursor.u, created_at: { [Op.lt]: at } },
+          { upvote_count: cursor.u, created_at: at, id: { [Op.lt]: cursor.i } }
+        ]
+      })
     }
   } else {
-    orderBy = 'p.created_at DESC, p.id DESC'
+    order = [['created_at', 'DESC'], ['id', 'DESC']]
 
     if (cursor) {
-      where.push(`(p.created_at, p.id) < (${add(cursor.t)}::timestamptz, ${add(cursor.i)}::uuid)`)
+      const at = new Date(cursor.t)
+      conditions.push({ [Op.or]: [{ created_at: { [Op.lt]: at } }, { created_at: at, id: { [Op.lt]: cursor.i } }] })
     }
   }
 
   // One extra row tells us whether another page exists
-  const limitRef = add(query.limit + 1)
+  const found = await Post.findAll({
+    attributes: FEED_COLUMNS,
+    where: { [Op.and]: conditions },
+    include: [withBuildingName],
+    order,
+    limit: query.limit + 1
+  })
 
-  const result = await pool.query(
-    `${feedSelect(activityRef, authorRef)}
-     WHERE ${where.join(' AND ')}
-     ORDER BY ${orderBy}
-     LIMIT ${limitRef}`,
-    params
-  )
-
-  const hasMore = result.rows.length > query.limit
-  const rows = hasMore ? result.rows.slice(0, query.limit) : result.rows
+  const all = found.map((row) => row.get({ plain: true }))
+  const hasMore = all.length > query.limit
+  const rows = hasMore ? all.slice(0, query.limit) : all
+  const marks = await viewerMarks(req.viewer, rows)
 
   return res.json({
-    posts: rows.map(formatFeedPost),
+    posts: rows.map((row) => formatFeedPost(row, req.viewer, marks)),
     hasMore,
     nextCursor: hasMore ? encodeCursor(query.sort, rows[rows.length - 1]) : null
   })
@@ -369,42 +371,41 @@ router.get('/', attachViewer, async (req, res) => {
 // ---------------------------------------------------------------
 // GET /api/posts/mine  (the caller's own posts, for the My posts page)
 // Registered ABOVE GET /:id, otherwise Express would read "mine" as an id.
-// secondsLeft is worked out by the database clock, so the countdown never depends on the browser clock.
 // ---------------------------------------------------------------
 router.get('/mine', guards, async (req, res) => {
-  const result = await pool.query(
-    `SELECT p.id, p.category, p.target, p.rating, p.content, p.status, p.sentiment_label,
-            p.floor, p.room, p.building_id, b.name AS building_name, p.created_at,
-            GREATEST(0, CEIL(EXTRACT(EPOCH FROM (p.editable_until - NOW()))))::int AS seconds_left,
-            u.upvotes
-     FROM posts p
-     LEFT JOIN buildings b ON b.id = p.building_id
-     LEFT JOIN LATERAL (
-       SELECT COUNT(*)::int AS upvotes FROM post_votes v WHERE v.post_id = p.id
-     ) u ON TRUE
-     WHERE p.author_hash = $1 AND p.status <> 'deleted'
-     ORDER BY p.created_at DESC, p.id DESC
-     LIMIT 100`,
-    [req.authorHash]
-  )
+  const found = await Post.findAll({
+    attributes: [
+      'id', 'category', 'target', 'rating', 'content', 'status', 'sentiment_label',
+      'floor', 'room', 'building_id', 'created_at', 'editable_until', 'upvote_count'
+    ],
+    where: { author_hash: req.authorHash, status: { [Op.ne]: 'deleted' } },
+    include: [withBuildingName],
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
+    limit: 100
+  })
 
-  const posts = result.rows.map((row) => ({
-    id: row.id,
-    category: row.category,
-    target: row.target,
-    rating: row.rating,
-    content: row.content,
-    status: row.status,
-    sentiment: row.sentiment_label,
-    upvotes: row.upvotes,
-    buildingId: row.building_id,
-    buildingName: row.building_name,
-    floor: row.floor,
-    room: row.room,
-    createdAt: row.created_at,
-    // Only live and held posts can still be changed
-    secondsLeft: row.status === 'published' || row.status === 'held' ? row.seconds_left : 0
-  }))
+  const posts = found.map((instance) => {
+    const row = instance.get({ plain: true })
+    const secondsLeft = Math.max(0, Math.ceil((new Date(row.editable_until).getTime() - Date.now()) / 1000))
+
+    return {
+      id: row.id,
+      category: row.category,
+      target: row.target,
+      rating: row.rating,
+      content: row.content,
+      status: row.status,
+      sentiment: row.sentiment_label,
+      upvotes: row.upvote_count,
+      buildingId: row.building_id,
+      buildingName: row.building ? row.building.name : null,
+      floor: row.floor,
+      room: row.room,
+      createdAt: row.created_at,
+      // Only live and held posts can still be changed
+      secondsLeft: row.status === 'published' || row.status === 'held' ? secondsLeft : 0
+    }
+  })
 
   return res.json({ posts })
 })
@@ -415,17 +416,20 @@ router.get('/mine', guards, async (req, res) => {
 router.get('/:id', attachViewer, async (req, res) => {
   assertPostId(req.params.id)
 
-  const result = await pool.query(`${feedSelect('$2', '$3')} WHERE p.id = $1 AND p.status = 'published'`, [
-    req.params.id,
-    req.viewer ? req.viewer.activityHash : null,
-    req.viewer ? req.viewer.authorHash : null
-  ])
+  const found = await Post.findOne({
+    attributes: FEED_COLUMNS,
+    where: { id: req.params.id, status: 'published' },
+    include: [withBuildingName]
+  })
 
-  if (result.rowCount === 0) {
+  if (!found) {
     throw new AppError(404, 'NOT_FOUND', 'Post not found.')
   }
 
-  return res.json({ post: formatFeedPost(result.rows[0]) })
+  const row = found.get({ plain: true })
+  const marks = await viewerMarks(req.viewer, [row])
+
+  return res.json({ post: formatFeedPost(row, req.viewer, marks) })
 })
 
 // ---------------------------------------------------------------
@@ -434,15 +438,13 @@ router.get('/:id', attachViewer, async (req, res) => {
 // even from two requests at the same moment.
 // ---------------------------------------------------------------
 async function loadPublishedPost(postId) {
-  const result = await pool.query(`SELECT id, author_hash FROM posts WHERE id = $1 AND status = 'published'`, [
-    postId
-  ])
+  const post = await Post.findOne({ attributes: ['id', 'author_hash'], where: { id: postId, status: 'published' }, raw: true })
 
-  if (result.rowCount === 0) {
+  if (!post) {
     throw new AppError(404, 'NOT_FOUND', 'Post not found.')
   }
 
-  return result.rows[0]
+  return post
 }
 
 router.post('/:id/upvote', guards, async (req, res) => {
@@ -454,28 +456,28 @@ router.post('/:id/upvote', guards, async (req, res) => {
     throw new AppError(403, 'OWN_POST', 'You cannot support your own post.')
   }
 
-  let inserted
+  let inserted = true
 
   try {
-    inserted = await pool.query(
-      `INSERT INTO post_votes (post_id, activity_hash)
-       VALUES ($1, $2)
-       ON CONFLICT DO NOTHING
-       RETURNING post_id`,
-      [post.id, req.activityHash]
-    )
+    // The vote and the stored me-too count change together, or not at all
+    await sequelize.transaction(async (transaction) => {
+      await PostVote.create({ post_id: post.id, activity_hash: req.activityHash }, { transaction })
+      await Post.increment('upvote_count', { by: 1, where: { id: post.id }, transaction })
+    })
   } catch (error) {
-    // The post was deleted a moment ago
-    if (error.code === '23503') {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      inserted = false
+    } else if (error.name === 'SequelizeForeignKeyConstraintError') {
+      // The post was deleted a moment ago
       throw new AppError(404, 'NOT_FOUND', 'Post not found.')
+    } else {
+      throw error
     }
-    throw error
   }
 
-  const count = await pool.query('SELECT COUNT(*)::int AS upvotes FROM post_votes WHERE post_id = $1', [post.id])
-  const upvotes = count.rows[0].upvotes
+  const upvotes = await PostVote.count({ where: { post_id: post.id } })
 
-  if (inserted.rowCount === 0) {
+  if (!inserted) {
     throw new AppError(409, 'ALREADY_SUPPORTED', 'You already said me too on this post.', { upvotes })
   }
 
@@ -521,25 +523,16 @@ router.post('/:id/report', guards, async (req, res) => {
 
   const reason = details ? `${REPORT_REASONS[data.reason]} - ${details}` : REPORT_REASONS[data.reason]
 
-  let inserted
-
   try {
-    inserted = await pool.query(
-      `INSERT INTO post_reports (post_id, reporter_hash, reason)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (post_id, reporter_hash) DO NOTHING
-       RETURNING id`,
-      [post.id, req.authorHash, reason]
-    )
+    await PostReport.create({ post_id: post.id, reporter_hash: req.authorHash, reason })
   } catch (error) {
-    if (error.code === '23503') {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      throw new AppError(409, 'ALREADY_REPORTED', 'You already reported this post. A moderator will review it.')
+    }
+    if (error.name === 'SequelizeForeignKeyConstraintError') {
       throw new AppError(404, 'NOT_FOUND', 'Post not found.')
     }
     throw error
-  }
-
-  if (inserted.rowCount === 0) {
-    throw new AppError(409, 'ALREADY_REPORTED', 'You already reported this post. A moderator will review it.')
   }
 
   return res.status(201).json({
@@ -575,111 +568,94 @@ router.post('/', guards, async (req, res) => {
   // on any problem it returns neutral, so scoring can never block a post.
   const sentiment = scorePost({ content: maskedContent.text, rating: data.rating })
 
-  const client = await pool.connect()
-  let post
+  // One post at a time per pseudonym, so parallel requests cannot beat the limit
+  const post = await withLock(`post-author:${req.authorHash}`, () =>
+    sequelize.transaction(async (transaction) => {
+      // 5 posts per hour per pseudonym, counted from the database (deleted posts count too)
+      const lastHour = await Post.findAll({
+        attributes: ['created_at'],
+        where: { author_hash: req.authorHash, created_at: { [Op.gt]: new Date(Date.now() - 60 * 60 * 1000) } },
+        order: [['created_at', 'ASC']],
+        raw: true,
+        transaction
+      })
 
-  try {
-    await client.query('BEGIN')
+      if (lastHour.length >= config.postsPerHour) {
+        const retryAfter = Math.max(
+          0,
+          Math.ceil((new Date(lastHour[0].created_at).getTime() + 60 * 60 * 1000 - Date.now()) / 1000)
+        ) || 60
+        const minutes = Math.max(1, Math.ceil(retryAfter / 60))
 
-    // One post at a time per pseudonym, so parallel requests cannot beat the limit
-    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [req.authorHash])
-
-    // 5 posts per hour per pseudonym, counted from the database (deleted posts count too)
-    const recent = await client.query(
-      `SELECT COUNT(*)::int AS total,
-              GREATEST(0, CEIL(EXTRACT(EPOCH FROM (MIN(created_at) + INTERVAL '1 hour' - NOW()))))::int AS retry_after
-       FROM posts
-       WHERE author_hash = $1 AND created_at > NOW() - INTERVAL '1 hour'`,
-      [req.authorHash]
-    )
-
-    if (recent.rows[0].total >= config.postsPerHour) {
-      const retryAfter = recent.rows[0].retry_after || 60
-      const minutes = Math.max(1, Math.ceil(retryAfter / 60))
-
-      throw new AppError(
-        429,
-        'POST_RATE_LIMIT',
-        `You can post ${config.postsPerHour} times per hour. Please try again in about ${minutes} minute${minutes === 1 ? '' : 's'}.`,
-        { retryAfterSeconds: retryAfter }
-      )
-    }
-
-    // Duplicate detection: a near-identical post from the same pseudonym in 24 hours
-    const duplicate = await client.query(
-      `SELECT 1
-       FROM posts
-       WHERE author_hash = $1
-         AND status <> 'deleted'
-         AND created_at > NOW() - INTERVAL '24 hours'
-         AND similarity(content, $2) >= $3::real
-       LIMIT 1`,
-      [req.authorHash, maskedContent.text, config.duplicateSimilarity]
-    )
-
-    if (duplicate.rowCount > 0) {
-      throw new AppError(
-        409,
-        'DUPLICATE_POST',
-        'You already posted something almost identical in the last 24 hours.'
-      )
-    }
-
-    // Optional building
-    let building = null
-
-    if (data.buildingId) {
-      const found = await client.query('SELECT id, department_id FROM buildings WHERE id = $1', [
-        data.buildingId
-      ])
-
-      if (found.rowCount === 0) {
-        throw new AppError(400, 'INVALID_BUILDING', 'Choose a valid building.', { field: 'buildingId' })
+        throw new AppError(
+          429,
+          'POST_RATE_LIMIT',
+          `You can post ${config.postsPerHour} times per hour. Please try again in about ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+          { retryAfterSeconds: retryAfter }
+        )
       }
 
-      building = found.rows[0]
-    }
+      // Duplicate detection: a near-identical post from the same pseudonym in 24 hours.
+      // At most a few dozen rows can match (5 posts per hour), so the comparison is done in JavaScript.
+      const earlier = await Post.findAll({
+        attributes: ['content'],
+        where: {
+          author_hash: req.authorHash,
+          status: { [Op.ne]: 'deleted' },
+          created_at: { [Op.gt]: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+        },
+        raw: true,
+        transaction
+      })
 
-    const departmentId = await resolveDepartmentId(client, maskedTarget.text, building)
+      if (earlier.some((row) => similarity(row.content, maskedContent.text) >= config.duplicateSimilarity)) {
+        throw new AppError(
+          409,
+          'DUPLICATE_POST',
+          'You already posted something almost identical in the last 24 hours.'
+        )
+      }
 
-    const inserted = await client.query(
-      `INSERT INTO posts
-         (author_hash, category, target, rating, content, status, hold_reason,
-          sentiment_label, sentiment_score,
-          department_id, building_id, floor, room, editable_until)
-       VALUES
-         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW() + ($14::int * INTERVAL '1 minute'))
-       RETURNING ${RETURNING_COLUMNS}`,
-      [
-        req.authorHash,
-        data.category,
-        maskedTarget.text,
-        data.rating,
-        maskedContent.text,
-        isHeld ? 'held' : 'published',
-        isHeld ? holdReasonFor(bannedWords) : null,
-        sentiment.label,
-        sentiment.score,
-        departmentId,
-        building ? building.id : null,
-        data.floor || null,
-        data.room || null,
-        config.editWindowMinutes
-      ]
-    )
+      // Optional building
+      let building = null
 
-    post = inserted.rows[0]
-    await client.query('COMMIT')
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
-  
-    // The post is saved. Grouping it into an issue runs in the background (FR10).
+      if (data.buildingId) {
+        building = await Building.findByPk(data.buildingId, { attributes: ['id', 'department_id'], raw: true, transaction })
+
+        if (!building) {
+          throw new AppError(400, 'INVALID_BUILDING', 'Choose a valid building.', { field: 'buildingId' })
+        }
+      }
+
+      const departmentId = await resolveDepartmentId(maskedTarget.text, building)
+
+      const created = await Post.create(
+        {
+          author_hash: req.authorHash,
+          category: data.category,
+          target: maskedTarget.text,
+          rating: data.rating,
+          content: maskedContent.text,
+          status: isHeld ? 'held' : 'published',
+          hold_reason: isHeld ? holdReasonFor(bannedWords) : null,
+          sentiment_label: sentiment.label,
+          sentiment_score: sentiment.score,
+          department_id: departmentId,
+          building_id: building ? building.id : null,
+          floor: data.floor || null,
+          room: data.room || null,
+          editable_until: new Date(Date.now() + config.editWindowMinutes * 60 * 1000)
+        },
+        { transaction }
+      )
+
+      return created.get({ plain: true })
+    })
+  )
+
+  // The post is saved. Grouping it into an issue runs in the background (FR10).
   // It never blocks the answer, and if it fails the post stays unclustered and the retry job tries again.
-  if (!isHeld) queueClustering(post.id) 
+  if (!isHeld) queueClustering(post.id)
 
   const wasMasked = maskedContent.masked || maskedTarget.masked
 
@@ -746,38 +722,35 @@ router.patch('/:id', guards, async (req, res) => {
     let building = null
 
     if (post.building_id) {
-      const found = await pool.query('SELECT department_id FROM buildings WHERE id = $1', [
-        post.building_id
-      ])
-      building = found.rows[0] || null
+      building = await Building.findByPk(post.building_id, { attributes: ['department_id'], raw: true })
     }
 
-    departmentId = await resolveDepartmentId(pool, nextTarget, building)
+    departmentId = await resolveDepartmentId(nextTarget, building)
   }
 
-  const updated = await pool.query(
-    `UPDATE posts
-     SET target = $1, rating = $2, content = $3, status = $4, hold_reason = $5, department_id = $6,
-         sentiment_label = $7, sentiment_score = $8
-     WHERE id = $9 AND author_hash = $10
-       AND status IN ('published', 'held')
-       AND editable_until > NOW()
-     RETURNING ${RETURNING_COLUMNS}`,
-    [
-      nextTarget,
-      nextRating,
-      nextContent,
+  const [updatedCount, updatedRows] = await Post.update(
+    {
+      target: nextTarget,
+      rating: nextRating,
+      content: nextContent,
       status,
-      holdReason,
-      departmentId,
-      sentimentLabel,
-      sentimentScore,
-      post.id,
-      req.authorHash
-    ]
+      hold_reason: holdReason,
+      department_id: departmentId,
+      sentiment_label: sentimentLabel,
+      sentiment_score: sentimentScore
+    },
+    {
+      where: {
+        id: post.id,
+        author_hash: req.authorHash,
+        status: { [Op.in]: ['published', 'held'] },
+        editable_until: { [Op.gt]: new Date() }
+      },
+      returning: true
+    }
   )
 
-  if (updated.rowCount === 0) {
+  if (updatedCount === 0) {
     throw new AppError(
       403,
       'EDIT_WINDOW_CLOSED',
@@ -785,8 +758,8 @@ router.patch('/:id', guards, async (req, res) => {
     )
   }
 
-   // An edit can change the sentiment, so the numbers of the issue this post belongs to are recalculated
-  await refreshClustersOfPosts(pool, [post.id])
+  // An edit can change the sentiment, so the numbers of the issue this post belongs to are recalculated
+  await refreshClustersOfPosts(undefined, [post.id])
 
   const wasMasked = Boolean((maskedContent && maskedContent.masked) || (maskedTarget && maskedTarget.masked))
 
@@ -798,7 +771,7 @@ router.patch('/:id', guards, async (req, res) => {
     message = 'Your post was updated. We hid some personal details automatically.'
   }
 
-  return res.json({ message, masked: wasMasked, post: formatPost(updated.rows[0]) })
+  return res.json({ message, masked: wasMasked, post: formatPost(updatedRows[0].get({ plain: true })) })
 })
 
 // ---------------------------------------------------------------
@@ -810,17 +783,19 @@ router.delete('/:id', guards, async (req, res) => {
 
   const post = await loadEditablePost(req.params.id, req.authorHash)
 
-  const result = await pool.query(
-    `UPDATE posts
-     SET status = 'deleted', content = '', hold_reason = NULL
-     WHERE id = $1 AND author_hash = $2
-       AND status IN ('published', 'held')
-       AND editable_until > NOW()
-     RETURNING id`,
-    [post.id, req.authorHash]
+  const [deletedCount] = await Post.update(
+    { status: 'deleted', content: '', hold_reason: null },
+    {
+      where: {
+        id: post.id,
+        author_hash: req.authorHash,
+        status: { [Op.in]: ['published', 'held'] },
+        editable_until: { [Op.gt]: new Date() }
+      }
+    }
   )
 
-  if (result.rowCount === 0) {
+  if (deletedCount === 0) {
     throw new AppError(
       403,
       'EDIT_WINDOW_CLOSED',
@@ -829,7 +804,7 @@ router.delete('/:id', guards, async (req, res) => {
   }
 
   // The deleted post no longer counts in its issue
-  await refreshClustersOfPosts(pool, [post.id])
+  await refreshClustersOfPosts(undefined, [post.id])
 
   return res.json({ message: 'Your post was deleted.' })
 })

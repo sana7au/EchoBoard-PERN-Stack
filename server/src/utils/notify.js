@@ -1,4 +1,5 @@
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import { Cluster, ClusterStatusHistory, ClusterVote, Notification, OfficialResponse, Post } from '../db/models.js'
 import { activityHash, authorHash } from './hmac.js'
 
 // Notifications (H28, FR22).
@@ -8,7 +9,7 @@ import { activityHash, authorHash } from './hmac.js'
 // and nothing may ever store them side by side. So notifications are NOT written when an admin acts. They are
 // created when the person asks (the bell refresh or the list): the token gives their user id, so the server can work
 // out BOTH hashes for that one request, find the issues they follow, and create what is missing under their
-// ACTIVITY hash. The author hash is only used inside the query and is never saved.
+// ACTIVITY hash. The author hash is only used inside the lookup and is never saved.
 //
 // What counts: a status change made by staff (old status is not NULL, so the "created" and "split" rows are left out)
 // or an official response, after the person started following, within the last 30 days, and not made by the
@@ -16,66 +17,94 @@ import { activityHash, authorHash } from './hmac.js'
 // when several requests run at the same time.
 
 const LOOKBACK_DAYS = 30
+const EXCERPT = 120
 
-const SYNC_SQL = `
-  WITH followed AS (
-    SELECT f.cluster_id, MIN(f.since) AS since
-    FROM (
-      SELECT v.cluster_id, v.created_at AS since
-      FROM cluster_votes v
-      WHERE v.activity_hash = $1::text
-      UNION ALL
-      SELECT p.cluster_id, p.created_at AS since
-      FROM posts p
-      WHERE p.author_hash = $2::text AND p.cluster_id IS NOT NULL AND p.status = 'published'
-    ) f
-    GROUP BY f.cluster_id
-  ),
-  events AS (
-    SELECT 'status:' || h.id::text AS event_key,
-           'Status update' AS title,
-           '"' || c.title || '" ' ||
-             CASE h.new_status
-               WHEN 'acknowledged' THEN 'was acknowledged by the university.'
-               WHEN 'in_progress' THEN 'is now in progress.'
-               WHEN 'resolved' THEN 'was marked resolved.'
-               ELSE 'was reopened.'
-             END AS message,
-           c.id AS cluster_id,
-           h.changed_at AS happened_at
-    FROM followed fl
-    JOIN clusters c ON c.id = fl.cluster_id
-    JOIN cluster_status_history h ON h.cluster_id = c.id
-    WHERE h.old_status IS NOT NULL
-      AND h.changed_by IS DISTINCT FROM $3::uuid
-      AND h.changed_at > fl.since
-      AND h.changed_at > NOW() - ($4::int * INTERVAL '1 day')
-
-    UNION ALL
-
-    SELECT 'response:' || r.id::text,
-           'Official response',
-           'Official response on "' || c.title || '": ' || LEFT(r.body, 120) ||
-             CASE WHEN CHAR_LENGTH(r.body) > 120 THEN '...' ELSE '' END,
-           c.id,
-           r.created_at
-    FROM followed fl
-    JOIN clusters c ON c.id = fl.cluster_id
-    JOIN official_responses r ON r.cluster_id = c.id
-    WHERE r.admin_id IS DISTINCT FROM $3::uuid
-      AND r.created_at > fl.since
-      AND r.created_at > NOW() - ($4::int * INTERVAL '1 day')
-  )
-  INSERT INTO notifications (recipient_hash, event_key, title, message, link, created_at)
-  SELECT $1::text, e.event_key, e.title, e.message, '/issues/' || e.cluster_id::text, e.happened_at
-  FROM events e
-  ON CONFLICT (recipient_hash, event_key) DO NOTHING`
+const STATUS_TEXT = {
+  acknowledged: 'was acknowledged by the university.',
+  in_progress: 'is now in progress.',
+  resolved: 'was marked resolved.'
+}
 
 // Creates the notifications this person has not got yet. It never throws: if it fails, the person still gets
 // what is already saved, and the next request tries again.
-export async function syncNotifications(db, user) {
+export async function syncNotifications(user) {
   try {
-    await db.query(SYNC_SQL, [activityHash(user.id), authorHash(user.id), user.id, LOOKBACK_DAYS])
+    const recipient = activityHash(user.id)
+    const lookback = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000)
+
+    // The issues this person follows, and since when
+    const [votes, posts] = await Promise.all([
+      ClusterVote.findAll({ attributes: ['cluster_id', 'created_at'], where: { activity_hash: recipient }, raw: true }),
+      Post.findAll({
+        attributes: ['cluster_id', 'created_at'],
+        where: { author_hash: authorHash(user.id), cluster_id: { [Op.ne]: null }, status: 'published' },
+        raw: true
+      })
+    ])
+
+    const since = new Map()
+
+    for (const row of [...votes, ...posts]) {
+      const time = new Date(row.created_at).getTime()
+      if (!since.has(row.cluster_id) || time < since.get(row.cluster_id)) since.set(row.cluster_id, time)
+    }
+
+    if (since.size === 0) return true
+
+    const clusterIds = [...since.keys()]
+    const notMine = (column) => ({ [Op.or]: [{ [column]: null }, { [column]: { [Op.ne]: user.id } }] })
+
+    const [clusters, history, responses] = await Promise.all([
+      Cluster.findAll({ attributes: ['id', 'title'], where: { id: { [Op.in]: clusterIds } }, raw: true }),
+      ClusterStatusHistory.findAll({
+        where: {
+          cluster_id: { [Op.in]: clusterIds },
+          old_status: { [Op.ne]: null },
+          changed_at: { [Op.gt]: lookback },
+          ...notMine('changed_by')
+        },
+        raw: true
+      }),
+      OfficialResponse.findAll({
+        where: { cluster_id: { [Op.in]: clusterIds }, created_at: { [Op.gt]: lookback }, ...notMine('admin_id') },
+        raw: true
+      })
+    ])
+
+    const titles = new Map(clusters.map((row) => [row.id, row.title]))
+    const rows = []
+
+    for (const entry of history) {
+      if (new Date(entry.changed_at).getTime() <= since.get(entry.cluster_id) || !titles.has(entry.cluster_id)) continue
+
+      rows.push({
+        recipient_hash: recipient,
+        event_key: `status:${entry.id}`,
+        title: 'Status update',
+        message: `"${titles.get(entry.cluster_id)}" ${STATUS_TEXT[entry.new_status] || 'was reopened.'}`,
+        link: `/issues/${entry.cluster_id}`,
+        created_at: entry.changed_at
+      })
+    }
+
+    for (const entry of responses) {
+      if (new Date(entry.created_at).getTime() <= since.get(entry.cluster_id) || !titles.has(entry.cluster_id)) continue
+
+      const excerpt = entry.body.slice(0, EXCERPT) + (entry.body.length > EXCERPT ? '...' : '')
+
+      rows.push({
+        recipient_hash: recipient,
+        event_key: `response:${entry.id}`,
+        title: 'Official response',
+        message: `Official response on "${titles.get(entry.cluster_id)}": ${excerpt}`,
+        link: `/issues/${entry.cluster_id}`,
+        created_at: entry.created_at
+      })
+    }
+
+    // ignoreDuplicates = ON CONFLICT DO NOTHING on (recipient_hash, event_key)
+    if (rows.length > 0) await Notification.bulkCreate(rows, { ignoreDuplicates: true })
+
     return true
   } catch (error) {
     console.error('Notification sync failed:', error.message)
@@ -83,14 +112,6 @@ export async function syncNotifications(db, user) {
   }
 }
 
-export async function countUnread(db, recipientHash) {
-  const result = await db.query(
-    'SELECT COUNT(*)::int AS unread FROM notifications WHERE recipient_hash = $1 AND is_read = FALSE',
-    [recipientHash]
-  )
-
-  return result.rows[0].unread
+export async function countUnread(recipientHash) {
+  return Notification.count({ where: { recipient_hash: recipientHash, is_read: false } })
 }
-
-// Used by the check script and by account deletion later
-export { pool }
