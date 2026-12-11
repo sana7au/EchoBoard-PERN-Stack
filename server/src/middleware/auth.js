@@ -1,5 +1,5 @@
 import jwt from 'jsonwebtoken'
-import pool from '../db/pool.js'
+import { User, BannedPseudonym } from '../db/models.js'
 import config from '../config/env.js'
 import { activityHash, authorHash } from '../utils/hmac.js'
 
@@ -27,26 +27,24 @@ export async function requireAuth(req, res, next) {
   }
 
   try {
-    const result = await pool.query(
-      `SELECT id, email, role, department_id, is_verified, password_changed_at
-       FROM users
-       WHERE id = $1`,
-      [payload.sub]
-    )
+    const user = await User.findByPk(payload.sub, {
+      attributes: ['id', 'email', 'role', 'department_id', 'is_verified', 'password_changed_at'],
+      raw: true
+    })
 
-    if (result.rowCount === 0 || !result.rows[0].is_verified) {
+    if (!user || !user.is_verified) {
       return unauthorized(res, 'INVALID_TOKEN', 'Invalid session. Please log in again.')
     }
 
     // A token made before the last password change is no longer valid (it was issued to someone who knew the old
     // password). Compared in whole seconds, because a token only stores whole seconds.
-    const changedAt = result.rows[0].password_changed_at
+    const changedAt = user.password_changed_at
 
     if (changedAt && payload.iat < Math.floor(new Date(changedAt).getTime() / 1000)) {
       return unauthorized(res, 'INVALID_TOKEN', 'Your password was changed. Please log in again.')
     }
 
-    req.user = result.rows[0]
+    req.user = user
     return next()
   } catch (error) {
     console.error('Auth check failed:', error.message)
@@ -117,9 +115,9 @@ export async function checkNotBanned(req, res, next) {
 
   try {
     const hash = authorHash(req.user.id)
-    const result = await pool.query('SELECT 1 FROM banned_pseudonyms WHERE author_hash = $1', [hash])
+    const banned = await BannedPseudonym.findByPk(hash, { attributes: ['author_hash'], raw: true })
 
-    if (result.rowCount > 0) {
+    if (banned) {
       return res.status(403).json({
         error: { code: 'BANNED', message: 'This account is no longer allowed to take part.' }
       })

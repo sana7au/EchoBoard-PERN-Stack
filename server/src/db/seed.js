@@ -1,7 +1,8 @@
 import bcrypt from 'bcryptjs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import pool from './pool.js'
+import sequelize from './sequelize.js'
+import { Department, Building, User } from './models.js'
 import config from '../config/env.js'
 import { campusBuildings } from './campusBuildings.js'
 
@@ -24,21 +25,27 @@ const demoUsers = [
   { email: 'admin@au.edu.pk', role: 'admin', department: 'CS' }
 ]
 
+// Creates the row, or updates it when a row with the same unique key already exists
+async function createOrUpdate(Model, where, values, transaction) {
+  const [row, created] = await Model.findOrCreate({ where, defaults: { ...where, ...values }, transaction })
+
+  if (!created) {
+    await row.update(values, { transaction })
+  }
+
+  return row
+}
+
 // ---------------------------------------------------------------
-// Seed runner. Accepts a pool or a client so reset.js can reuse it inside a transaction.
+// Seed runner. Pass { transaction } so reset.js can run it inside one transaction.
 // ---------------------------------------------------------------
-export async function runSeed(db) {
+export async function runSeed({ transaction } = {}) {
   // Departments
   const departmentIds = {}
+
   for (const dept of departments) {
-    const result = await db.query(
-      `INSERT INTO departments (code, name)
-       VALUES ($1, $2)
-       ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name
-       RETURNING id, code`,
-      [dept.code, dept.name]
-    )
-    departmentIds[result.rows[0].code] = result.rows[0].id
+    const row = await createOrUpdate(Department, { code: dept.code }, { name: dept.name }, transaction)
+    departmentIds[row.code] = row.id
   }
 
   // Buildings (from campusBuildings.js). A building with a known code is updated, a new code is added.
@@ -47,32 +54,33 @@ export async function runSeed(db) {
       throw new Error(`Building ${building.code} uses an unknown department code: ${building.department}`)
     }
 
-    const departmentId = building.department ? departmentIds[building.department] : null
-
-    await db.query(
-      `INSERT INTO buildings (code, name, latitude, longitude, department_id)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (code) DO UPDATE SET
-         name = EXCLUDED.name,
-         latitude = EXCLUDED.latitude,
-         longitude = EXCLUDED.longitude,
-         department_id = EXCLUDED.department_id`,
-      [building.code, building.name, building.latitude, building.longitude, departmentId]
+    await createOrUpdate(
+      Building,
+      { code: building.code },
+      {
+        name: building.name,
+        latitude: building.latitude,
+        longitude: building.longitude,
+        department_id: building.department ? departmentIds[building.department] : null
+      },
+      transaction
     )
   }
 
   // Demo accounts (password hashed with bcryptjs)
   const passwordHash = await bcrypt.hash(config.demoPassword, 10)
+
   for (const user of demoUsers) {
-    await db.query(
-      `INSERT INTO users (email, password_hash, role, department_id, is_verified)
-       VALUES ($1, $2, $3, $4, TRUE)
-       ON CONFLICT (email) DO UPDATE SET
-         password_hash = EXCLUDED.password_hash,
-         role = EXCLUDED.role,
-         department_id = EXCLUDED.department_id,
-         is_verified = TRUE`,
-      [user.email.toLowerCase(), passwordHash, user.role, departmentIds[user.department]]
+    await createOrUpdate(
+      User,
+      { email: user.email.toLowerCase() },
+      {
+        password_hash: passwordHash,
+        role: user.role,
+        department_id: departmentIds[user.department],
+        is_verified: true
+      },
+      transaction
     )
   }
 
@@ -88,7 +96,8 @@ const isDirectRun =
   process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
 
 if (isDirectRun) {
-  runSeed(pool)
+  sequelize
+    .transaction((transaction) => runSeed({ transaction }))
     .then(() => {
       console.log('Seed finished.')
     })
@@ -97,6 +106,6 @@ if (isDirectRun) {
       process.exitCode = 1
     })
     .finally(async () => {
-      await pool.end()
+      await sequelize.close()
     })
 }

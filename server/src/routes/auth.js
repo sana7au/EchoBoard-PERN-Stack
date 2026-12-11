@@ -3,7 +3,9 @@ import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import crypto from 'node:crypto'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import { User, OtpCode, Notification, BannedPseudonym } from '../db/models.js'
 import config from '../config/env.js'
 import { classifyEmail } from '../utils/emailRules.js'
 import { sendOtpEmail, sendPasswordChangedEmail } from '../utils/mailer.js'
@@ -66,39 +68,70 @@ function generateOtp() {
   return String(crypto.randomInt(0, 1000000)).padStart(6, '0')
 }
 
+// Stops a route from inside a transaction callback. The transaction rolls back, the route sends the answer.
+class RouteStop extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.extra = extra
+  }
+}
+
 // Creates a new OTP row (hashed) and retires any older unused codes for the same purpose
-async function issueOtp(db, userId, purpose) {
+async function issueOtp(userId, purpose) {
   const code = generateOtp()
   const codeHash = await bcrypt.hash(code, 8)
 
-  await db.query(
-    `UPDATE otp_codes
-     SET used_at = NOW()
-     WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL`,
-    [userId, purpose]
-  )
+  await sequelize.transaction(async (transaction) => {
+    await OtpCode.update(
+      { used_at: new Date() },
+      { where: { user_id: userId, purpose, used_at: null }, transaction }
+    )
 
-  await db.query(
-    `INSERT INTO otp_codes (user_id, code_hash, purpose, expires_at)
-     VALUES ($1, $2, $3, NOW() + ($4::int * INTERVAL '1 minute'))`,
-    [userId, codeHash, purpose, config.otp.expiryMinutes]
-  )
+    await OtpCode.create(
+      {
+        user_id: userId,
+        code_hash: codeHash,
+        purpose,
+        expires_at: new Date(Date.now() + config.otp.expiryMinutes * 60 * 1000)
+      },
+      { transaction }
+    )
+  })
 
   return code
 }
 
 // Seconds the person still has to wait before another code may be sent (0 means allowed)
 async function getCooldownSeconds(userId, purpose) {
-  const result = await pool.query(
-    `SELECT GREATEST(0, CEIL($3::int - EXTRACT(EPOCH FROM (NOW() - created_at))))::int AS wait
-     FROM otp_codes
-     WHERE user_id = $1 AND purpose = $2
-     ORDER BY created_at DESC
-     LIMIT 1`,
-    [userId, purpose, config.otp.resendSeconds]
-  )
+  const last = await OtpCode.findOne({
+    where: { user_id: userId, purpose },
+    attributes: ['created_at'],
+    order: [['created_at', 'DESC']],
+    raw: true
+  })
 
-  return result.rowCount === 0 ? 0 : result.rows[0].wait
+  if (!last) return 0
+
+  const elapsedSeconds = (Date.now() - new Date(last.created_at).getTime()) / 1000
+  return Math.max(0, Math.ceil(config.otp.resendSeconds - elapsedSeconds))
+}
+
+// Counts one guess against a code, atomically: the row is locked, so parallel guesses cannot beat the limit.
+// Returns the number of attempts used, or null when the code can no longer be tried (used, expired, too many).
+async function countAttempt(otpId) {
+  return sequelize.transaction(async (transaction) => {
+    const row = await OtpCode.findByPk(otpId, { transaction, lock: transaction.LOCK.UPDATE })
+
+    if (!row || row.used_at || row.attempts >= config.otp.maxAttempts || new Date(row.expires_at) <= new Date()) {
+      return null
+    }
+
+    row.attempts += 1
+    await row.save({ transaction })
+    return row.attempts
+  })
 }
 
 // ---------------------------------------------------------------
@@ -174,38 +207,31 @@ router.post('/register', async (req, res) => {
 
   try {
     const passwordHash = await bcrypt.hash(data.password, 10)
-    const existing = await pool.query('SELECT id, is_verified FROM users WHERE email = $1', [email])
+    const existing = await User.findOne({ where: { email }, attributes: ['id', 'is_verified'], raw: true })
 
     let userId
 
-    if (existing.rowCount > 0) {
-      const user = existing.rows[0]
-
-      if (user.is_verified) {
+    if (existing) {
+      if (existing.is_verified) {
         return fail(res, 409, 'EMAIL_EXISTS', 'An account with this email already exists. Please log in.')
       }
 
       // Unverified account trying again: allowed, but the resend cooldown still applies
-      const wait = await getCooldownSeconds(user.id, 'register')
+      const wait = await getCooldownSeconds(existing.id, 'register')
       if (wait > 0) {
         return fail(res, 429, 'OTP_COOLDOWN', `Please wait ${wait} seconds before requesting a new code.`, {
           retryAfterSeconds: wait
         })
       }
 
-      await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, user.id])
-      userId = user.id
+      await User.update({ password_hash: passwordHash }, { where: { id: existing.id } })
+      userId = existing.id
     } else {
-      const inserted = await pool.query(
-        `INSERT INTO users (email, password_hash, role, is_verified)
-         VALUES ($1, $2, $3, FALSE)
-         RETURNING id`,
-        [email, passwordHash, status]
-      )
-      userId = inserted.rows[0].id
+      const created = await User.create({ email, password_hash: passwordHash, role: status, is_verified: false })
+      userId = created.id
     }
 
-    const code = await issueOtp(pool, userId, 'register')
+    const code = await issueOtp(userId, 'register')
 
     try {
       await sendOtpEmail(email, code, config.otp.expiryMinutes)
@@ -223,7 +249,7 @@ router.post('/register', async (req, res) => {
     })
   } catch (error) {
     // Two parallel registrations for the same email: the unique constraint stops the second
-    if (error.code === '23505') {
+    if (error.name === 'SequelizeUniqueConstraintError') {
       return fail(res, 409, 'EMAIL_EXISTS', 'An account with this email already exists. Please log in.')
     }
     console.error('Register failed:', error.message)
@@ -245,39 +271,32 @@ router.post('/verify-otp', async (req, res) => {
   }
 
   try {
-    const userResult = await pool.query(
-      `SELECT id, email, role, department_id, is_verified
-       FROM users
-       WHERE email = $1`,
-      [email]
-    )
+    const user = await User.findOne({
+      where: { email },
+      attributes: ['id', 'email', 'role', 'department_id', 'is_verified'],
+      raw: true
+    })
 
-    if (userResult.rowCount === 0) {
+    if (!user) {
       return fail(res, 400, 'INVALID_CODE', 'That code is not correct.')
     }
-
-    const user = userResult.rows[0]
 
     if (user.is_verified) {
       return fail(res, 409, 'ALREADY_VERIFIED', 'This email is already verified. Please log in.')
     }
 
-    const otpResult = await pool.query(
-      `SELECT id, code_hash, attempts, (expires_at <= NOW()) AS expired
-       FROM otp_codes
-       WHERE user_id = $1 AND purpose = 'register' AND used_at IS NULL
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [user.id]
-    )
+    const otp = await OtpCode.findOne({
+      where: { user_id: user.id, purpose: 'register', used_at: null },
+      attributes: ['id', 'code_hash', 'attempts', 'expires_at'],
+      order: [['created_at', 'DESC']],
+      raw: true
+    })
 
-    if (otpResult.rowCount === 0) {
+    if (!otp) {
       return fail(res, 400, 'NO_ACTIVE_CODE', 'No active code. Please request a new one.')
     }
 
-    const otp = otpResult.rows[0]
-
-    if (otp.expired) {
+    if (new Date(otp.expires_at) <= new Date()) {
       return fail(res, 400, 'CODE_EXPIRED', 'This code has expired. Please request a new one.')
     }
 
@@ -286,19 +305,12 @@ router.post('/verify-otp', async (req, res) => {
     }
 
     // Count the attempt first, atomically, so parallel guesses cannot beat the limit
-    const bump = await pool.query(
-      `UPDATE otp_codes
-       SET attempts = attempts + 1
-       WHERE id = $1 AND used_at IS NULL AND attempts < $2 AND expires_at > NOW()
-       RETURNING attempts`,
-      [otp.id, config.otp.maxAttempts]
-    )
+    const attemptsUsed = await countAttempt(otp.id)
 
-    if (bump.rowCount === 0) {
+    if (attemptsUsed === null) {
       return fail(res, 429, 'TOO_MANY_ATTEMPTS', 'Too many wrong attempts. Please request a new code.')
     }
 
-    const attemptsUsed = bump.rows[0].attempts
     const matches = await bcrypt.compare(data.code, otp.code_hash)
 
     if (!matches) {
@@ -318,29 +330,16 @@ router.post('/verify-otp', async (req, res) => {
     }
 
     // Correct code: mark it used and verify the account in one transaction
-    const client = await pool.connect()
+    await sequelize.transaction(async (transaction) => {
+      const row = await OtpCode.findByPk(otp.id, { transaction, lock: transaction.LOCK.UPDATE })
 
-    try {
-      await client.query('BEGIN')
-
-      const used = await client.query(
-        'UPDATE otp_codes SET used_at = NOW() WHERE id = $1 AND used_at IS NULL RETURNING id',
-        [otp.id]
-      )
-
-      if (used.rowCount === 0) {
-        await client.query('ROLLBACK')
-        return fail(res, 400, 'NO_ACTIVE_CODE', 'No active code. Please request a new one.')
+      if (!row || row.used_at) {
+        throw new RouteStop(400, 'NO_ACTIVE_CODE', 'No active code. Please request a new one.')
       }
 
-      await client.query('UPDATE users SET is_verified = TRUE WHERE id = $1', [user.id])
-      await client.query('COMMIT')
-    } catch (transactionError) {
-      await client.query('ROLLBACK')
-      throw transactionError
-    } finally {
-      client.release()
-    }
+      await row.update({ used_at: new Date() }, { transaction })
+      await User.update({ is_verified: true }, { where: { id: user.id }, transaction })
+    })
 
     // Registering by email does not sign the person in: they log in with their new password next.
     // (Sign in with Google is different: Google proves the mailbox and the person is signed in at once.)
@@ -350,6 +349,8 @@ router.post('/verify-otp', async (req, res) => {
       role: user.role
     })
   } catch (error) {
+    if (error instanceof RouteStop) return fail(res, error.status, error.code, error.message, error.extra)
+
     console.error('Verify OTP failed:', error.message)
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
   }
@@ -372,13 +373,12 @@ router.post('/resend-otp', async (req, res) => {
   const genericMessage = 'If this email has a pending signup, a new code has been sent.'
 
   try {
-    const userResult = await pool.query('SELECT id, is_verified FROM users WHERE email = $1', [email])
+    const user = await User.findOne({ where: { email }, attributes: ['id', 'is_verified'], raw: true })
 
-    if (userResult.rowCount === 0 || userResult.rows[0].is_verified) {
+    if (!user || user.is_verified) {
       return res.json({ message: genericMessage, resendAfterSeconds: config.otp.resendSeconds })
     }
 
-    const user = userResult.rows[0]
     const wait = await getCooldownSeconds(user.id, 'register')
 
     if (wait > 0) {
@@ -387,7 +387,7 @@ router.post('/resend-otp', async (req, res) => {
       })
     }
 
-    const code = await issueOtp(pool, user.id, 'register')
+    const code = await issueOtp(user.id, 'register')
 
     try {
       await sendOtpEmail(email, code, config.otp.expiryMinutes)
@@ -417,14 +417,12 @@ router.post('/login', async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      `SELECT id, email, password_hash, role, department_id, is_verified
-       FROM users
-       WHERE email = $1`,
-      [email]
-    )
+    const user = await User.findOne({
+      where: { email },
+      attributes: ['id', 'email', 'password_hash', 'role', 'department_id', 'is_verified'],
+      raw: true
+    })
 
-    const user = result.rows[0]
     const passwordOk = await bcrypt.compare(data.password, user ? user.password_hash : DUMMY_HASH)
 
     if (!user || !passwordOk) {
@@ -468,8 +466,7 @@ router.post('/forgot-password', async (req, res) => {
   }
 
   try {
-    const found = await pool.query('SELECT id, is_verified FROM users WHERE email = $1', [email])
-    const user = found.rows[0]
+    const user = await User.findOne({ where: { email }, attributes: ['id', 'is_verified'], raw: true })
 
     // No account, or an account that never verified its email: same answer, nothing is sent
     if (!user || !user.is_verified) {
@@ -482,16 +479,13 @@ router.post('/forgot-password', async (req, res) => {
 
     if (wait > 0) return res.json(reply)
 
-    const recent = await pool.query(
-      `SELECT COUNT(*)::int AS total
-       FROM otp_codes
-       WHERE user_id = $1 AND purpose = 'reset' AND created_at > NOW() - INTERVAL '1 hour'`,
-      [user.id]
-    )
+    const recent = await OtpCode.count({
+      where: { user_id: user.id, purpose: 'reset', created_at: { [Op.gt]: new Date(Date.now() - 60 * 60 * 1000) } }
+    })
 
-    if (recent.rows[0].total >= MAX_RESET_CODES_PER_HOUR) return res.json(reply)
+    if (recent >= MAX_RESET_CODES_PER_HOUR) return res.json(reply)
 
-    const code = await issueOtp(pool, user.id, 'reset')
+    const code = await issueOtp(user.id, 'reset')
 
     try {
       await sendOtpEmail(email, code, config.otp.expiryMinutes, 'reset')
@@ -537,40 +531,39 @@ router.post('/reset-password', async (req, res) => {
     fail(res, 400, 'INVALID_CODE', 'That code is not correct or has expired. Request a new code if it keeps failing.')
 
   try {
-    const found = await pool.query('SELECT id, password_hash FROM users WHERE email = $1 AND is_verified = TRUE', [email])
-    const user = found.rows[0]
+    const user = await User.findOne({
+      where: { email, is_verified: true },
+      attributes: ['id', 'password_hash'],
+      raw: true
+    })
 
     if (!user) {
       await bcrypt.compare(data.code, DUMMY_HASH)
       return badCode()
     }
 
-    const otpResult = await pool.query(
-      `SELECT id, code_hash
-       FROM otp_codes
-       WHERE user_id = $1 AND purpose = 'reset' AND used_at IS NULL AND expires_at > NOW() AND attempts < $2
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [user.id, config.otp.maxAttempts]
-    )
+    const otp = await OtpCode.findOne({
+      where: {
+        user_id: user.id,
+        purpose: 'reset',
+        used_at: null,
+        expires_at: { [Op.gt]: new Date() },
+        attempts: { [Op.lt]: config.otp.maxAttempts }
+      },
+      attributes: ['id', 'code_hash'],
+      order: [['created_at', 'DESC']],
+      raw: true
+    })
 
-    if (otpResult.rowCount === 0) {
+    if (!otp) {
       await bcrypt.compare(data.code, DUMMY_HASH)
       return badCode()
     }
 
-    const otp = otpResult.rows[0]
-
     // Count the attempt first, atomically, so parallel guesses cannot beat the limit
-    const bump = await pool.query(
-      `UPDATE otp_codes
-       SET attempts = attempts + 1
-       WHERE id = $1 AND used_at IS NULL AND attempts < $2 AND expires_at > NOW()
-       RETURNING attempts`,
-      [otp.id, config.otp.maxAttempts]
-    )
+    const attemptsUsed = await countAttempt(otp.id)
 
-    if (bump.rowCount === 0) return badCode()
+    if (attemptsUsed === null) return badCode()
 
     if (!(await bcrypt.compare(data.code, otp.code_hash))) return badCode()
 
@@ -579,42 +572,28 @@ router.post('/reset-password', async (req, res) => {
     }
 
     const newHash = await bcrypt.hash(data.password, 10)
-    const client = await pool.connect()
 
-    try {
-      await client.query('BEGIN')
+    await sequelize.transaction(async (transaction) => {
+      const row = await OtpCode.findByPk(otp.id, { transaction, lock: transaction.LOCK.UPDATE })
 
-      const used = await client.query('UPDATE otp_codes SET used_at = NOW() WHERE id = $1 AND used_at IS NULL RETURNING id', [
-        otp.id
-      ])
+      if (!row || row.used_at) throw new RouteStop(400, 'INVALID_CODE', 'invalid')
 
-      if (used.rowCount === 0) {
-        await client.query('ROLLBACK')
-        return badCode()
-      }
+      await row.update({ used_at: new Date() }, { transaction })
 
       // password_changed_at ends every login made before this moment (see requireAuth)
-      await client.query('UPDATE users SET password_hash = $2, password_changed_at = NOW() WHERE id = $1', [
-        user.id,
-        newHash
-      ])
+      await User.update({ password_hash: newHash, password_changed_at: new Date() }, { where: { id: user.id }, transaction })
 
       // No other open code of this account can be used any more
-      await client.query('UPDATE otp_codes SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [user.id])
-
-      await client.query('COMMIT')
-    } catch (transactionError) {
-      await client.query('ROLLBACK')
-      throw transactionError
-    } finally {
-      client.release()
-    }
+      await OtpCode.update({ used_at: new Date() }, { where: { user_id: user.id, used_at: null }, transaction })
+    })
 
     // A notice for the owner of the mailbox. A failure here never undoes the reset.
     sendPasswordChangedEmail(email).catch((mailError) => console.error('Password notice failed:', mailError.message))
 
     return res.json({ message: 'Your password was updated. Log in with your new password.', email })
   } catch (error) {
+    if (error instanceof RouteStop) return badCode()
+
     console.error('Reset password failed:', error.message)
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
   }
@@ -705,52 +684,48 @@ router.delete('/account', requireAuth, async (req, res) => {
     })
   }
 
-  const client = await pool.connect()
-
   try {
-    await client.query('BEGIN')
+    await sequelize.transaction(async (transaction) => {
+      // Lock the row so two deletions (or a role change) at the same moment cannot disagree
+      const locked = await User.findByPk(req.user.id, {
+        attributes: ['id', 'role'],
+        transaction,
+        lock: transaction.LOCK.UPDATE
+      })
 
-    // Lock the row so two deletions (or a role change) at the same moment cannot disagree
-    const locked = await client.query('SELECT id, role FROM users WHERE id = $1 FOR UPDATE', [req.user.id])
-
-    if (locked.rowCount === 0) {
-      await client.query('ROLLBACK')
-      return fail(res, 401, 'INVALID_TOKEN', 'Invalid session. Please log in again.')
-    }
-
-    const banned = await client.query('SELECT 1 FROM banned_pseudonyms WHERE author_hash = $1', [
-      authorHash(req.user.id)
-    ])
-
-    if (banned.rowCount > 0) {
-      await client.query('ROLLBACK')
-      return fail(res, 403, 'BANNED', 'This account is restricted, so it cannot be deleted.')
-    }
-
-    if (locked.rows[0].role === 'admin') {
-      const others = await client.query(
-        `SELECT COUNT(*)::int AS total FROM users WHERE role = 'admin' AND is_verified = TRUE AND id <> $1`,
-        [req.user.id]
-      )
-
-      if (others.rows[0].total === 0) {
-        await client.query('ROLLBACK')
-        return fail(res, 409, 'LAST_ADMIN', 'You are the only admin. Make another admin first, then delete this account.')
+      if (!locked) {
+        throw new RouteStop(401, 'INVALID_TOKEN', 'Invalid session. Please log in again.')
       }
-    }
 
-    await client.query('DELETE FROM notifications WHERE recipient_hash = $1', [activityHash(req.user.id)])
-    await client.query('DELETE FROM users WHERE id = $1', [req.user.id])
+      const banned = await BannedPseudonym.findByPk(authorHash(req.user.id), { attributes: ['author_hash'], transaction })
 
-    await client.query('COMMIT')
+      if (banned) {
+        throw new RouteStop(403, 'BANNED', 'This account is restricted, so it cannot be deleted.')
+      }
+
+      if (locked.role === 'admin') {
+        const others = await User.count({
+          where: { role: 'admin', is_verified: true, id: { [Op.ne]: req.user.id } },
+          transaction
+        })
+
+        if (others === 0) {
+          throw new RouteStop(409, 'LAST_ADMIN', 'You are the only admin. Make another admin first, then delete this account.')
+        }
+      }
+
+      await Notification.destroy({ where: { recipient_hash: activityHash(req.user.id) }, transaction })
+
+      // The OTP codes go with the account (ON DELETE CASCADE)
+      await User.destroy({ where: { id: req.user.id }, transaction })
+    })
 
     return res.json({ message: 'Your account was deleted. Your posts stay, and nothing links them to you.' })
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => {})
+    if (error instanceof RouteStop) return fail(res, error.status, error.code, error.message, error.extra)
+
     console.error('Delete account failed:', error.message)
     return fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
-  } finally {
-    client.release()
   }
 })
 
