@@ -1,10 +1,13 @@
 import { Router } from 'express'
-import pool from '../db/pool.js'
+import { Op, fn, col } from 'sequelize'
+import { Building, Department, Cluster, Post } from '../db/models.js'
 import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
-import { issueFilter, issueScopeSql, parseAnalyticsFilters, postFilter, sentimentLabel } from '../utils/analytics.js'
+import { loadIssueScope, issueWhere, parseAnalyticsFilters, postWhere, sentimentLabel } from '../utils/analytics.js'
 import { readDate, readText } from '../utils/mapFilters.js'
+import { dayKey, daysBetween, defaultRange, mondayOf, startOfDay, weekKeyOf, weekKeysBetween } from '../utils/weeks.js'
+
 const router = Router()
 
 // Analytics are for admins only (plan Section 2.5). The role is read from the database again on every request.
@@ -41,6 +44,24 @@ function echoFilters(filters) {
   }
 }
 
+// The database cuts posts into Monday-to-Sunday weeks (in the time zone of the session, see db/sequelize.js)
+const weekColumn = () => fn('date_trunc', 'week', col('posts.created_at'))
+
+// Adds one grouped row to a bucket: { posts, positive, neutral, negative, sum }
+function emptyBucket() {
+  return { posts: 0, positive: 0, neutral: 0, negative: 0, sum: 0 }
+}
+
+function addToBucket(bucket, row) {
+  const total = Number(row.total)
+
+  bucket.posts += total
+  bucket[row.sentiment_label] += total
+  bucket.sum += Number(row.score_sum)
+}
+
+const average = (bucket) => (bucket.posts > 0 ? bucket.sum / bucket.posts : null)
+
 // ---------------------------------------------------------------
 // GET /api/staff/analytics/summary?category=&sentiment=&departmentId=&from=&to=
 // The KPI cards: total feedback, open issues, resolution rate, average response time (FR18).
@@ -48,70 +69,100 @@ function echoFilters(filters) {
 router.get('/summary', async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
 
-  const post = postFilter(filters, 1)
-  const issue = issueFilter(filters, 1)
-
-  const [posts, issues] = await Promise.all([
-    pool.query(
-      `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'positive')::int AS positive,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'neutral')::int AS neutral,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'negative')::int AS negative,
-              AVG(p.sentiment_score)::double precision AS avg_sentiment
-       FROM posts p
-       WHERE p.status = 'published'${post.clause}`,
-      post.params
-    ),
-    pool.query(
-      `WITH issue_scope AS (${issueScopeSql(issue.clause)})
-       SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE status = 'open')::int AS open,
-              COUNT(*) FILTER (WHERE status = 'acknowledged')::int AS acknowledged,
-              COUNT(*) FILTER (WHERE status = 'in_progress')::int AS in_progress,
-              COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
-              COUNT(*) FILTER (WHERE acknowledged_at IS NOT NULL)::int AS acknowledged_issues,
-              (AVG(GREATEST(0, EXTRACT(EPOCH FROM (acknowledged_at - first_reported_at)) * 1000))
-                 FILTER (WHERE acknowledged_at IS NOT NULL))::double precision AS avg_response_ms,
-              (AVG(GREATEST(0, EXTRACT(EPOCH FROM (resolved_at - first_reported_at)) * 1000))
-                 FILTER (WHERE status = 'resolved' AND resolved_at IS NOT NULL))::double precision AS avg_resolution_ms
-       FROM issue_scope`,
-      issue.params
-    )
+  const [grouped, issues] = await Promise.all([
+    Post.findAll({
+      attributes: ['sentiment_label', [fn('COUNT', col('id')), 'total'], [fn('SUM', col('sentiment_score')), 'score_sum']],
+      where: { status: 'published', ...postWhere(filters) },
+      group: ['sentiment_label'],
+      raw: true
+    }),
+    loadIssueScope(filters)
   ])
 
-  const p = posts.rows[0]
-  const i = issues.rows[0]
-  const sentiment = hideSmall(p.avg_sentiment, p.total)
+  const posts = emptyBucket()
+  grouped.forEach((row) => addToBucket(posts, row))
+
+  const byStatus = { open: 0, acknowledged: 0, in_progress: 0, resolved: 0 }
+  let acknowledgedIssues = 0
+  let responseTotal = 0
+  let resolutionTotal = 0
+
+  for (const issue of issues) {
+    byStatus[issue.status] += 1
+
+    const first = new Date(issue.first_reported_at).getTime()
+
+    if (issue.acknowledged_at) {
+      acknowledgedIssues += 1
+      responseTotal += Math.max(0, new Date(issue.acknowledged_at).getTime() - first)
+    }
+
+    if (issue.status === 'resolved' && issue.resolved_at) {
+      resolutionTotal += Math.max(0, new Date(issue.resolved_at).getTime() - first)
+    }
+  }
+
+  const resolvedWithDate = issues.filter((issue) => issue.status === 'resolved' && issue.resolved_at).length
+  const sentiment = hideSmall(average(posts), posts.posts)
 
   return res.json({
     filters: echoFilters(filters),
     minGroupSize: config.minGroupSize,
     feedback: {
-      total: p.total,
-      positive: p.positive,
-      neutral: p.neutral,
-      negative: p.negative,
+      total: posts.posts,
+      positive: posts.positive,
+      neutral: posts.neutral,
+      negative: posts.negative,
       avgSentiment: sentiment.avgSentiment,
       small: sentiment.small
     },
     issues: {
-      total: i.total,
+      total: issues.length,
       // The "open issues" card: every issue that is not resolved yet
-      active: i.total - i.resolved,
-      byStatus: { open: i.open, acknowledged: i.acknowledged, in_progress: i.in_progress, resolved: i.resolved },
-      resolved: i.resolved,
+      active: issues.length - byStatus.resolved,
+      byStatus,
+      resolved: byStatus.resolved,
       // resolved / all issues in scope, in percent with one decimal (null when there are no issues)
-      resolutionRate: i.total > 0 ? round((i.resolved / i.total) * 100, 1) : null
+      resolutionRate: issues.length > 0 ? round((byStatus.resolved / issues.length) * 100, 1) : null
     },
     response: {
-      acknowledgedIssues: i.acknowledged_issues,
-      averageResponseMs: i.avg_response_ms === null ? null : Math.round(i.avg_response_ms),
-      resolvedIssues: i.resolved,
-      averageResolutionMs: i.avg_resolution_ms === null ? null : Math.round(i.avg_resolution_ms)
+      acknowledgedIssues,
+      averageResponseMs: acknowledgedIssues > 0 ? Math.round(responseTotal / acknowledgedIssues) : null,
+      resolvedIssues: byStatus.resolved,
+      averageResolutionMs: resolvedWithDate > 0 ? Math.round(resolutionTotal / resolvedWithDate) : null
     },
     generatedAt: new Date().toISOString()
   })
 })
+
+// The weeks of the trend and the heatmap: the date range, or the last 12 weeks including this one.
+// The range can be limited to maxDays.
+function resolveWeekRange(filters, maxDays, tooLong) {
+  const { fromDay, toDay } = defaultRange(filters.from, filters.to)
+  const days = daysBetween(fromDay, toDay)
+
+  if (days < 0) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'The start date must not be later than the end date.', { field: 'from' })
+  }
+
+  if (days > maxDays) {
+    throw new AppError(400, 'VALIDATION_ERROR', tooLong, { field: 'from' })
+  }
+
+  return { fromDay, toDay }
+}
+
+// The posts of the weeks in the range (whole Monday-to-Sunday weeks), with the filters but without their own dates
+function weekRangeWhere(filters, fromDay, toDay) {
+  const end = mondayOf(startOfDay(toDay))
+  end.setDate(end.getDate() + 7)
+
+  return {
+    status: 'published',
+    ...postWhere(filters, { dates: false }),
+    created_at: { [Op.gte]: mondayOf(startOfDay(fromDay)), [Op.lt]: end }
+  }
+}
 
 // ---------------------------------------------------------------
 // GET /api/staff/analytics/trend?category=&sentiment=&departmentId=&from=&to=
@@ -121,92 +172,63 @@ router.get('/summary', async (req, res) => {
 // ---------------------------------------------------------------
 router.get('/trend', async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
+  const { fromDay, toDay } = resolveWeekRange(filters, MAX_TREND_DAYS, 'Choose a range of two years or less.')
 
-  // The range is worked out by the database, so "today" follows the database clock like every other date here
-  const range = await pool.query(
-    `SELECT to_char(r.to_day, 'YYYY-MM-DD') AS to_day,
-            to_char(COALESCE($1::date, r.to_day - 77), 'YYYY-MM-DD') AS from_day
-     FROM (SELECT COALESCE($2::date, CURRENT_DATE) AS to_day) r`,
-    [filters.from, filters.to]
-  )
+  // The weeks themselves are the date range, so the date filters are left out of both queries
+  const [grouped, issues] = await Promise.all([
+    Post.findAll({
+      attributes: [
+        [weekColumn(), 'week_start'],
+        'sentiment_label',
+        [fn('COUNT', col('posts.id')), 'total'],
+        [fn('SUM', col('posts.sentiment_score')), 'score_sum']
+      ],
+      where: weekRangeWhere(filters, fromDay, toDay),
+      group: [weekColumn(), 'sentiment_label'],
+      raw: true
+    }),
+    loadIssueScope(filters, { dates: false })
+  ])
 
-  const { from_day: fromDay, to_day: toDay } = range.rows[0]
-  const days = (Date.parse(toDay) - Date.parse(fromDay)) / 86400000
+  const postWeeks = new Map()
 
-  if (days < 0) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'The start date must not be later than the end date.', { field: 'from' })
+  for (const row of grouped) {
+    const key = dayKey(new Date(row.week_start))
+    if (!postWeeks.has(key)) postWeeks.set(key, emptyBucket())
+    addToBucket(postWeeks.get(key), row)
   }
 
-  if (days > MAX_TREND_DAYS) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Choose a range of two years or less.', { field: 'from' })
+  const newIssues = new Map()
+  const resolvedIssues = new Map()
+
+  for (const issue of issues) {
+    const key = weekKeyOf(issue.first_reported_at)
+    newIssues.set(key, (newIssues.get(key) || 0) + 1)
+
+    if (issue.status === 'resolved' && issue.resolved_at) {
+      const resolvedKey = weekKeyOf(issue.resolved_at)
+      resolvedIssues.set(resolvedKey, (resolvedIssues.get(resolvedKey) || 0) + 1)
+    }
   }
-
-  // The weeks themselves are the date range, so the date filters are left out of both clauses
-  const post = postFilter(filters, 3, { dates: false })
-  const issue = issueFilter(filters, 3 + post.params.length, { dates: false })
-
-  const result = await pool.query(
-    `WITH weeks AS (
-       SELECT generate_series(date_trunc('week', $1::date), date_trunc('week', $2::date), INTERVAL '1 week') AS week_start
-     ),
-     post_weeks AS (
-       SELECT date_trunc('week', p.created_at) AS week_start,
-              COUNT(*)::int AS posts,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'positive')::int AS positive,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'neutral')::int AS neutral,
-              COUNT(*) FILTER (WHERE p.sentiment_label = 'negative')::int AS negative,
-              AVG(p.sentiment_score)::double precision AS avg_sentiment
-       FROM posts p
-       WHERE p.status = 'published'
-         AND p.created_at >= date_trunc('week', $1::date)
-         AND p.created_at < date_trunc('week', $2::date) + INTERVAL '1 week'${post.clause}
-       GROUP BY 1
-     ),
-     issue_scope AS (${issueScopeSql(issue.clause)}),
-     new_issues AS (
-       SELECT date_trunc('week', first_reported_at) AS week_start, COUNT(*)::int AS total
-       FROM issue_scope
-       GROUP BY 1
-     ),
-     resolved_issues AS (
-       SELECT date_trunc('week', resolved_at) AS week_start, COUNT(*)::int AS total
-       FROM issue_scope
-       WHERE status = 'resolved' AND resolved_at IS NOT NULL
-       GROUP BY 1
-     )
-     SELECT to_char(w.week_start, 'YYYY-MM-DD') AS week_start,
-            COALESCE(pw.posts, 0) AS posts,
-            COALESCE(pw.positive, 0) AS positive,
-            COALESCE(pw.neutral, 0) AS neutral,
-            COALESCE(pw.negative, 0) AS negative,
-            pw.avg_sentiment,
-            COALESCE(ni.total, 0) AS new_issues,
-            COALESCE(ri.total, 0) AS resolved_issues
-     FROM weeks w
-     LEFT JOIN post_weeks pw ON pw.week_start = w.week_start
-     LEFT JOIN new_issues ni ON ni.week_start = w.week_start
-     LEFT JOIN resolved_issues ri ON ri.week_start = w.week_start
-     ORDER BY w.week_start ASC`,
-    [fromDay, toDay, ...post.params, ...issue.params]
-  )
 
   return res.json({
     filters: echoFilters(filters),
     range: { from: fromDay, to: toDay },
     minGroupSize: config.minGroupSize,
-    weeks: result.rows.map((row) => {
-      const sentiment = hideSmall(row.avg_sentiment, row.posts)
+    weeks: weekKeysBetween(fromDay, toDay).map((weekStart) => {
+      const bucket = postWeeks.get(weekStart) || emptyBucket()
+      const sentiment = hideSmall(average(bucket), bucket.posts)
 
       return {
-        weekStart: row.week_start,
-        posts: row.posts,
-        positive: row.positive,
-        neutral: row.neutral,
-        negative: row.negative,
+        weekStart,
+        posts: bucket.posts,
+        positive: bucket.positive,
+        neutral: bucket.neutral,
+        negative: bucket.negative,
         avgSentiment: sentiment.avgSentiment,
         small: sentiment.small,
-        newIssues: row.new_issues,
-        resolvedIssues: row.resolved_issues
+        newIssues: newIssues.get(weekStart) || 0,
+        resolvedIssues: resolvedIssues.get(weekStart) || 0
       }
     })
   })
@@ -220,52 +242,62 @@ router.get('/trend', async (req, res) => {
 router.get('/by-department', async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
 
-  const post = postFilter(filters, 1)
-  const issue = issueFilter(filters, 1 + post.params.length)
-  const onlyOne = filters.departmentId ? `AND dep.id = $${1 + post.params.length + issue.params.length}::uuid` : ''
-  const extra = filters.departmentId ? [filters.departmentId] : []
+  const [departments, grouped, issues] = await Promise.all([
+    Department.findAll({ attributes: ['id', 'code', 'name'], raw: true }),
+    Post.findAll({
+      attributes: ['department_id', 'sentiment_label', [fn('COUNT', col('id')), 'total'], [fn('SUM', col('sentiment_score')), 'score_sum']],
+      where: { status: 'published', ...postWhere(filters) },
+      group: ['department_id', 'sentiment_label'],
+      raw: true
+    }),
+    loadIssueScope(filters)
+  ])
 
-  const result = await pool.query(
-    `WITH issue_scope AS (${issueScopeSql(issue.clause)}),
-     issue_totals AS (
-       SELECT department_id,
-              COUNT(*)::int AS issues,
-              COUNT(*) FILTER (WHERE status <> 'resolved')::int AS active,
-              COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved
-       FROM issue_scope
-       GROUP BY department_id
-     ),
-     post_totals AS (
-       SELECT p.department_id,
-              COUNT(*)::int AS posts,
-              AVG(p.sentiment_score)::double precision AS avg_sentiment
-       FROM posts p
-       WHERE p.status = 'published'${post.clause}
-       GROUP BY p.department_id
-     )
-     SELECT dep.id, dep.code, dep.name,
-            COALESCE(it.issues, 0) AS issues,
-            COALESCE(it.active, 0) AS active,
-            COALESCE(it.resolved, 0) AS resolved,
-            COALESCE(pt.posts, 0) AS posts,
-            pt.avg_sentiment
-     FROM (
-       SELECT id, code, name FROM departments
-       UNION ALL
-       SELECT NULL::uuid, NULL::varchar, NULL::varchar
-     ) dep
-     LEFT JOIN issue_totals it ON it.department_id IS NOT DISTINCT FROM dep.id
-     LEFT JOIN post_totals pt ON pt.department_id IS NOT DISTINCT FROM dep.id
-     WHERE (dep.id IS NOT NULL OR COALESCE(it.issues, 0) > 0 OR COALESCE(pt.posts, 0) > 0) ${onlyOne}
-     ORDER BY COALESCE(it.active, 0) DESC, COALESCE(it.issues, 0) DESC, dep.name ASC NULLS LAST`,
-    [...post.params, ...issue.params, ...extra]
-  )
+  const postsBy = new Map()
+  for (const row of grouped) {
+    const key = row.department_id || 'none'
+    if (!postsBy.has(key)) postsBy.set(key, emptyBucket())
+    addToBucket(postsBy.get(key), row)
+  }
+
+  const issuesBy = new Map()
+  for (const issue of issues) {
+    const key = issue.department_id || 'none'
+    if (!issuesBy.has(key)) issuesBy.set(key, { issues: 0, active: 0, resolved: 0 })
+
+    const entry = issuesBy.get(key)
+    entry.issues += 1
+    if (issue.status === 'resolved') entry.resolved += 1
+    else entry.active += 1
+  }
+
+  const rows = departments.map((department) => ({ ...department }))
+
+  // Feedback or issues without a department get their own row, only when there is some
+  if (postsBy.has('none') || issuesBy.has('none')) rows.push({ id: null, code: null, name: null })
+
+  const result = rows
+    .filter((row) => !filters.departmentId || row.id === filters.departmentId.toLowerCase())
+    .map((row) => {
+      const key = row.id || 'none'
+      const issueTotals = issuesBy.get(key) || { issues: 0, active: 0, resolved: 0 }
+      const bucket = postsBy.get(key) || emptyBucket()
+
+      return { ...row, ...issueTotals, bucket }
+    })
+    .sort((a, b) => {
+      if (b.active !== a.active) return b.active - a.active
+      if (b.issues !== a.issues) return b.issues - a.issues
+      if (a.name === null) return 1
+      if (b.name === null) return -1
+      return a.name.localeCompare(b.name)
+    })
 
   return res.json({
     filters: echoFilters(filters),
     minGroupSize: config.minGroupSize,
-    departments: result.rows.map((row) => {
-      const sentiment = hideSmall(row.avg_sentiment, row.posts)
+    departments: result.map((row) => {
+      const sentiment = hideSmall(average(row.bucket), row.bucket.posts)
 
       return {
         id: row.id,
@@ -275,7 +307,7 @@ router.get('/by-department', async (req, res) => {
         active: row.active,
         resolved: row.resolved,
         resolutionRate: row.issues > 0 ? round((row.resolved / row.issues) * 100, 1) : null,
-        posts: row.posts,
+        posts: row.bucket.posts,
         avgSentiment: sentiment.avgSentiment,
         small: sentiment.small
       }
@@ -306,44 +338,43 @@ router.get('/top-issues', async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
   const limit = readLimit(req.query)
 
-  const issue = issueFilter(filters, 1)
+  const found = await Cluster.findAll({
+    attributes: [
+      'id', 'title', 'status', 'category', 'department_id', 'building_id', 'report_count',
+      'first_reported_at', 'avg_sentiment', 'supporter_count'
+    ],
+    where: { ...issueWhere(filters), status: { [Op.ne]: 'resolved' } },
+    include: [
+      { model: Department, as: 'department', attributes: ['name'], required: false },
+      { model: Building, as: 'building', attributes: ['name'], required: false }
+    ],
+    order: [['report_count', 'DESC'], ['supporter_count', 'DESC'], ['first_reported_at', 'ASC'], ['id', 'ASC']],
+    limit
+  })
 
-  const result = await pool.query(
-    `WITH issue_scope AS (${issueScopeSql(issue.clause)})
-     SELECT i.id, i.title, i.status, i.category, i.reports, i.first_reported_at, i.avg_sentiment,
-            i.department_id, d.name AS department_name,
-            i.building_id, b.name AS building_name,
-            (SELECT COUNT(*)::int FROM cluster_votes v WHERE v.cluster_id = i.id) AS supporters,
-            FLOOR(EXTRACT(EPOCH FROM (NOW() - i.first_reported_at)) / 86400)::int AS days_open
-     FROM issue_scope i
-     LEFT JOIN departments d ON d.id = i.department_id
-     LEFT JOIN buildings b ON b.id = i.building_id
-     WHERE i.status <> 'resolved'
-     ORDER BY i.reports DESC, supporters DESC, i.first_reported_at ASC, i.id ASC
-     LIMIT $${1 + issue.params.length}`,
-    [...issue.params, limit]
-  )
+  const now = Date.now()
 
   return res.json({
     filters: echoFilters(filters),
     limit,
-    issues: result.rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      category: row.category,
-      department: row.department_id ? { id: row.department_id, name: row.department_name } : null,
-      building: row.building_id ? { id: row.building_id, name: row.building_name } : null,
-      reports: row.reports,
-      supporters: row.supporters,
-      avgSentiment: round(row.avg_sentiment, 3),
-      sentiment: sentimentLabel(row.avg_sentiment),
-      firstReportedAt: row.first_reported_at,
-      daysOpen: row.days_open
-    }))
+    issues: found
+      .map((instance) => instance.get({ plain: true }))
+      .map((row) => ({
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        category: row.category,
+        department: row.department_id ? { id: row.department_id, name: row.department ? row.department.name : null } : null,
+        building: row.building_id ? { id: row.building_id, name: row.building ? row.building.name : null } : null,
+        reports: row.report_count,
+        supporters: row.supporter_count,
+        avgSentiment: round(row.avg_sentiment, 3),
+        sentiment: sentimentLabel(row.avg_sentiment),
+        firstReportedAt: row.first_reported_at,
+        daysOpen: Math.floor((now - new Date(row.first_reported_at).getTime()) / 86400000)
+      }))
   })
 })
-
 
 // ---------------------------------------------------------------
 // H32: heatmap (FR16)
@@ -370,80 +401,44 @@ function readWholeNumber(query, field, fallback, min, max) {
   return number
 }
 
-// The weeks the grid covers. With no dates: the last 12 weeks including this one (the same rule as the trend).
-// The range is worked out by the database, so "today" follows the database clock like every other date here.
-async function resolveWeekRange(filters) {
-  const range = await pool.query(
-    `SELECT to_char(r.to_day, 'YYYY-MM-DD') AS to_day,
-            to_char(COALESCE($1::date, r.to_day - 77), 'YYYY-MM-DD') AS from_day
-     FROM (SELECT COALESCE($2::date, CURRENT_DATE) AS to_day) r`,
-    [filters.from, filters.to]
-  )
-
-  const { from_day: fromDay, to_day: toDay } = range.rows[0]
-  const days = (Date.parse(toDay) - Date.parse(fromDay)) / 86400000
-
-  if (days < 0) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'The start date must not be later than the end date.', { field: 'from' })
-  }
-
-  if (days > MAX_HEATMAP_DAYS) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Choose a range of one year or less.', { field: 'from' })
-  }
-
-  return { fromDay, toDay }
-}
-
 // ---------------------------------------------------------------
 // GET /api/staff/analytics/heatmap?category=&sentiment=&departmentId=&from=&to=
 // ---------------------------------------------------------------
 router.get('/heatmap', async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
-  const { fromDay, toDay } = await resolveWeekRange(filters)
+  const { fromDay, toDay } = resolveWeekRange(filters, MAX_HEATMAP_DAYS, 'Choose a range of one year or less.')
 
-  // The weeks are the date range, so the date filters are left out of the clause
-  const post = postFilter(filters, 3, { dates: false })
-
-  const [weekRows, departmentRows, cellRows] = await Promise.all([
-    pool.query(
-      `SELECT to_char(w.week_start, 'YYYY-MM-DD') AS week_start
-       FROM (
-         SELECT generate_series(date_trunc('week', $1::date), date_trunc('week', $2::date), INTERVAL '1 week') AS week_start
-       ) w
-       ORDER BY w.week_start ASC`,
-      [fromDay, toDay]
-    ),
-    pool.query('SELECT id, code, name FROM departments ORDER BY name ASC'),
-    pool.query(
-      `SELECT to_char(date_trunc('week', p.created_at), 'YYYY-MM-DD') AS week_start,
-              p.department_id,
-              COUNT(*)::int AS posts,
-              AVG(p.sentiment_score)::double precision AS avg_sentiment
-       FROM posts p
-       WHERE p.status = 'published'
-         AND p.created_at >= date_trunc('week', $1::date)
-         AND p.created_at < date_trunc('week', $2::date) + INTERVAL '1 week'${post.clause}
-       GROUP BY 1, 2`,
-      [fromDay, toDay, ...post.params]
-    )
+  const [departments, grouped] = await Promise.all([
+    Department.findAll({ attributes: ['id', 'code', 'name'], order: [['name', 'ASC']], raw: true }),
+    Post.findAll({
+      attributes: [
+        [weekColumn(), 'week_start'],
+        'department_id',
+        [fn('COUNT', col('posts.id')), 'total'],
+        [fn('AVG', col('posts.sentiment_score')), 'avg_sentiment']
+      ],
+      where: weekRangeWhere(filters, fromDay, toDay),
+      group: [weekColumn(), 'department_id'],
+      raw: true
+    })
   ])
 
-  const weeks = weekRows.rows.map((row) => row.week_start)
+  const weeks = weekKeysBetween(fromDay, toDay)
 
   const byCell = new Map()
-  for (const row of cellRows.rows) {
-    byCell.set(`${row.department_id || 'none'}|${row.week_start}`, row)
+  for (const row of grouped) {
+    byCell.set(`${row.department_id || 'none'}|${dayKey(new Date(row.week_start))}`, {
+      posts: Number(row.total),
+      avg_sentiment: row.avg_sentiment === null ? null : Number(row.avg_sentiment)
+    })
   }
 
   let hiddenCells = 0
 
   const buildRow = (id, code, name) => {
-    let total = 0
-
     const cells = weeks.map((weekStart) => {
       const found = byCell.get(`${id || 'none'}|${weekStart}`)
       const posts = found ? found.posts : 0
-      total += posts
 
       const hidden = hideSmall(found ? found.avg_sentiment : null, posts)
       if (hidden.small) hiddenCells += 1
@@ -458,12 +453,12 @@ router.get('/heatmap', async (req, res) => {
       }
     })
 
-    return { id, code, name, total, cells }
+    return { id, code, name, cells }
   }
 
   const wanted = filters.departmentId
-    ? departmentRows.rows.filter((department) => department.id === filters.departmentId.toLowerCase())
-    : departmentRows.rows
+    ? departments.filter((department) => department.id === filters.departmentId.toLowerCase())
+    : departments
 
   const rows = wanted.map((department) => buildRow(department.id, department.code, department.name))
 
@@ -479,12 +474,12 @@ router.get('/heatmap', async (req, res) => {
     minGroupSize: config.minGroupSize,
     weeks,
     // Every department, so the filter bar can list them even when one is selected
-    departments: departmentRows.rows.map((department) => ({
+    departments: departments.map((department) => ({
       id: department.id,
       code: department.code,
       name: department.name
     })),
-    rows: rows.map(({ id, code, name, cells }) => ({ id, code, name, cells })),
+    rows,
     hiddenCells,
     generatedAt: new Date().toISOString()
   })
@@ -514,48 +509,35 @@ router.get('/heatmap/posts', async (req, res) => {
   const offset = readWholeNumber(req.query, 'offset', 0, 0, 100000)
 
   // The cell itself fixes the department and the week, so those filters are not used here
-  const extra = postFilter({ ...filters, departmentId: null, from: null, to: null }, 3, { dates: false })
+  const monday = mondayOf(startOfDay(weekStart))
+  const nextMonday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 7)
+
+  const where = {
+    status: 'published',
+    ...postWhere({ ...filters, departmentId: null, from: null, to: null }),
+    created_at: { [Op.gte]: monday, [Op.lt]: nextMonday },
+    department_id: cellDepartment === 'none' ? null : cellDepartment
+  }
 
   let departmentName = 'Not assigned'
-  const params = [weekStart]
-  let where = `p.status = 'published'
-    AND p.created_at >= date_trunc('week', $1::date)
-    AND p.created_at < date_trunc('week', $1::date) + INTERVAL '1 week'`
 
-  if (cellDepartment === 'none') {
-    where += ' AND p.department_id IS NULL'
-  } else {
-    const found = await pool.query('SELECT name FROM departments WHERE id = $1', [cellDepartment])
+  if (cellDepartment !== 'none') {
+    const found = await Department.findByPk(cellDepartment, { attributes: ['name'], raw: true })
 
-    if (found.rowCount === 0) {
+    if (!found) {
       throw new AppError(404, 'NOT_FOUND', 'Department not found.')
     }
 
-    departmentName = found.rows[0].name
-    params.push(cellDepartment)
-    where += ` AND p.department_id = $2::uuid`
+    departmentName = found.name
   }
 
-  // The category and sentiment placeholders must follow the ones above ($1 and maybe $2)
-  const extraShift = postFilter({ ...filters, departmentId: null, from: null, to: null }, params.length + 1, {
-    dates: false
+  const count = await Post.findOne({
+    attributes: [[fn('COUNT', col('id')), 'total'], [fn('AVG', col('sentiment_score')), 'avg_sentiment']],
+    where,
+    raw: true
   })
-  where += extraShift.clause
-  params.push(...extraShift.params)
 
-  // `extra` was only built to show the shape; extraShift is the one used
-  void extra
-
-  const count = await pool.query(
-    `SELECT to_char(date_trunc('week', $1::date), 'YYYY-MM-DD') AS week_start,
-            COUNT(*)::int AS total,
-            AVG(p.sentiment_score)::double precision AS avg_sentiment
-     FROM posts p
-     WHERE ${where}`,
-    params
-  )
-
-  const total = count.rows[0].total
+  const total = Number(count.total)
 
   if (total < config.minGroupSize) {
     throw new AppError(
@@ -565,42 +547,39 @@ router.get('/heatmap/posts', async (req, res) => {
     )
   }
 
-  const limitRef = `$${params.length + 1}`
-  const offsetRef = `$${params.length + 2}`
+  const found = await Post.findAll({
+    attributes: ['id', 'category', 'target', 'rating', 'content', 'sentiment_label', 'floor', 'room', 'created_at'],
+    where,
+    include: [{ model: Building, as: 'building', attributes: ['name'], required: false }],
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
+    limit,
+    offset
+  })
 
-  const result = await pool.query(
-    `SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label, p.floor, p.room,
-            b.name AS building_name, p.created_at
-     FROM posts p
-     LEFT JOIN buildings b ON b.id = p.building_id
-     WHERE ${where}
-     ORDER BY p.created_at DESC, p.id DESC
-     LIMIT ${limitRef} OFFSET ${offsetRef}`,
-    [...params, limit, offset]
-  )
-
-  const average = round(count.rows[0].avg_sentiment, 3)
+  const rows = found.map((instance) => instance.get({ plain: true }))
+  const averageScore = round(Number(count.avg_sentiment), 3)
 
   return res.json({
     department: { id: cellDepartment === 'none' ? null : cellDepartment, name: departmentName },
-    weekStart: count.rows[0].week_start,
+    weekStart: dayKey(monday),
     minGroupSize: config.minGroupSize,
     total,
-    avgSentiment: average,
-    sentiment: sentimentLabel(average),
-    posts: result.rows.map((row) => ({
+    avgSentiment: averageScore,
+    sentiment: sentimentLabel(averageScore),
+    posts: rows.map((row) => ({
       id: row.id,
       category: row.category,
       target: row.target,
       rating: row.rating,
       content: row.content,
       sentiment: row.sentiment_label,
-      buildingName: row.building_name,
+      buildingName: row.building ? row.building.name : null,
       floor: row.floor,
       room: row.room,
       createdAt: row.created_at
     })),
-    hasMore: offset + result.rows.length < total
+    hasMore: offset + rows.length < total
   })
 })
+
 export default router

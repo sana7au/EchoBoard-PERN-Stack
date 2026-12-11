@@ -1,9 +1,11 @@
 import { Router } from 'express'
 import PDFDocument from 'pdfkit'
-import pool from '../db/pool.js'
+import { Department } from '../db/models.js'
 import config from '../config/env.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
-import { parseAnalyticsFilters, postFilter } from '../utils/analytics.js'
+import { parseAnalyticsFilters } from '../utils/analytics.js'
+import { loadExportScope } from '../utils/exportScope.js'
+import { dayKey } from '../utils/weeks.js'
 
 const router = Router()
 
@@ -152,67 +154,30 @@ function drawSummary(doc, summary, y) {
 
 router.get('/export.pdf', adminGuards, async (req, res) => {
   const filters = parseAnalyticsFilters(req.query)
-  const post = postFilter(filters, 1)
-
-  const minRef = `$${post.params.length + 1}`
-  const limitRef = `$${post.params.length + 2}`
-
-  // One row per matching post, with the size of its department-and-week group next to it (same as the CSV)
-  const scope = `
-    SELECT p.id, p.created_at, p.department_id, p.building_id, p.cluster_id, p.category, p.target, p.rating,
-           p.content, p.sentiment_label, p.sentiment_score,
-           COUNT(*) OVER (PARTITION BY p.department_id, date_trunc('week', p.created_at))::int AS cell_posts
-    FROM posts p
-    WHERE p.status = 'published'${post.clause}`
-
-  const [summaryResult, found, department] = await Promise.all([
-    pool.query(
-      `WITH scope AS (${scope})
-       SELECT COUNT(*) FILTER (WHERE cell_posts >= ${minRef}::int)::int AS total,
-              COUNT(*) FILTER (WHERE cell_posts < ${minRef}::int)::int AS hidden,
-              ROUND((AVG(sentiment_score) FILTER (WHERE cell_posts >= ${minRef}::int))::numeric, 2)::float AS avg_score,
-              COUNT(*) FILTER (WHERE cell_posts >= ${minRef}::int AND sentiment_label = 'positive')::int AS positive,
-              COUNT(*) FILTER (WHERE cell_posts >= ${minRef}::int AND sentiment_label = 'neutral')::int AS neutral,
-              COUNT(*) FILTER (WHERE cell_posts >= ${minRef}::int AND sentiment_label = 'negative')::int AS negative
-       FROM scope`,
-      [...post.params, config.minGroupSize]
-    ),
-    pool.query(
-      `WITH scope AS (${scope})
-       SELECT to_char(s.created_at, 'YYYY-MM-DD') AS posted,
-              d.name AS department, s.category, s.target, s.rating, s.sentiment_label,
-              c.status AS issue_status, s.content
-       FROM scope s
-       LEFT JOIN departments d ON d.id = s.department_id
-       LEFT JOIN clusters c ON c.id = s.cluster_id
-       WHERE s.cell_posts >= ${minRef}::int
-       ORDER BY s.created_at DESC, s.id DESC
-       LIMIT ${limitRef}`,
-      [...post.params, config.minGroupSize, PDF_MAX_ROWS + 1]
-    ),
-    filters.departmentId
-      ? pool.query('SELECT name FROM departments WHERE id = $1', [filters.departmentId])
-      : Promise.resolve({ rows: [] })
+    // The posts and the numbers, with the small-group rule already applied (utils/exportScope.js, same as the CSV)
+  const [scope, department] = await Promise.all([
+    loadExportScope(filters, PDF_MAX_ROWS),
+    filters.departmentId ? Department.findByPk(filters.departmentId, { attributes: ['name'], raw: true }) : null
   ])
 
-  const stats = summaryResult.rows[0]
-  const truncated = found.rows.length > PDF_MAX_ROWS
-  const rows = (truncated ? found.rows.slice(0, PDF_MAX_ROWS) : found.rows).map((row) => ({
-    posted: row.posted,
-    department: clean(row.department) || 'Not assigned',
+  const stats = { ...scope.summary, hidden: scope.hidden }
+  const truncated = scope.rows.length > PDF_MAX_ROWS
+  const rows = (truncated ? scope.rows.slice(0, PDF_MAX_ROWS) : scope.rows).map((row) => ({
+    posted: dayKey(new Date(row.created_at)),
+    department: clean(row.department ? row.department.name : '') || 'Not assigned',
     category: titleCase(row.category),
     target: clean(row.target),
     rating: `${row.rating} / 5`,
     sentiment: titleCase(row.sentiment_label),
     sentimentKey: row.sentiment_label,
-    issueStatus: titleCase(row.issue_status) || '-',
+    issueStatus: titleCase(row.cluster ? row.cluster.status : '') || '-',
     feedback: shorten(clean(row.content), FEEDBACK_MAX_CHARS)
   }))
 
   const stamp = new Date().toISOString().slice(0, 10)
 
   const filterText = [
-    `Department: ${department.rows.length > 0 ? clean(department.rows[0].name) : 'All departments'}`,
+    `Department: ${department ? clean(department.name) : 'All departments'}`,
     `Category: ${filters.category ? titleCase(filters.category) : 'All categories'}`,
     `Sentiment: ${filters.sentiment ? titleCase(filters.sentiment) : 'Any sentiment'}`,
     `Dates: ${filters.from || 'start'} to ${filters.to || 'today'}`
@@ -245,7 +210,7 @@ router.get('/export.pdf', adminGuards, async (req, res) => {
   doc.text(`Generated on ${stamp}. Every post is anonymous: no author, user or hash is included.`, MARGIN, 66)
   doc.text(filterText, MARGIN, 80)
 
-  let y = drawSummary(doc, { ...stats, avgScore: stats.avg_score }, 102) + 14
+  let y = drawSummary(doc, stats, 102) + 14
 
   if (stats.hidden > 0) {
     doc.font('Helvetica').fontSize(8).fillColor(COLORS.muted)

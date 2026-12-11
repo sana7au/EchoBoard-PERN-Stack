@@ -1,6 +1,7 @@
 import { Op } from 'sequelize'
 import { Cluster } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
+import { dayAfter, startOfDay } from './weeks.js'
 
 // The filters of the campus map (FR36), shared by GET /api/map/pins and GET /api/buildings/:id/summary.
 // Both read the same published posts and apply the same rules here, so the pins and the building panel
@@ -72,11 +73,7 @@ export function hasMapFilters(filters) {
   return Boolean(filters.category || filters.sentiment || filters.status || filters.from || filters.to)
 }
 
-// A calendar date such as 2026-11-21 as the start of that day in the server's own time zone
-function startOfDay(text) {
-  const [year, month, day] = text.split('-').map(Number)
-  return new Date(year, month - 1, day)
-}
+
 
 // The filters as Sequelize options for a query on the posts model: { where, include }.
 // Spread them into the query:  Post.findAll({ where: { status: 'published', ...where }, include, ... })
@@ -100,11 +97,7 @@ export function postFilter(filters) {
 
     if (filters.from) where.created_at[Op.gte] = startOfDay(filters.from)
 
-    if (filters.to) {
-      const end = startOfDay(filters.to)
-      end.setDate(end.getDate() + 1)
-      where.created_at[Op.lt] = end
-    }
+      if (filters.to) where.created_at[Op.lt] = dayAfter(filters.to)
   }
 
   return { where, include }

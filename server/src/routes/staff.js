@@ -1,6 +1,8 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op, fn, col } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import { AuditLog, BannedPseudonym, Building, Cluster, Post, PostReport, User } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 import { requireAuth, requireStaff } from '../middleware/auth.js'
 import { authorHash } from '../utils/hmac.js'
@@ -8,6 +10,7 @@ import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
 import { queueClustering, refreshClustersOfPosts } from '../utils/clusterPost.js'
 import { sharedKeywords, tfidfSimilarities } from '../utils/cluster.js'
+
 const router = Router()
 
 // Everything under /api/staff needs a signed-in moderator or admin.
@@ -91,12 +94,28 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
 // from the same pseudonym, so a moderator can see what a ban would also reject.
 // counts gives the numbers for the tab badges.
 // ---------------------------------------------------------------
-const POST_COLUMNS = `
-  p.id, p.category, p.target, p.rating, p.content, p.sentiment_label, p.floor, p.room,
-  b.name AS building_name, p.created_at,
-  (SELECT COUNT(*)::int
-   FROM posts o
-   WHERE o.author_hash = p.author_hash AND o.status = 'held' AND o.id <> p.id) AS same_author_held`
+const POST_COLUMNS = [
+  'id', 'author_hash', 'status', 'category', 'target', 'rating', 'content', 'sentiment_label',
+  'floor', 'room', 'created_at', 'hold_reason'
+]
+
+const withBuildingName = { model: Building, as: 'building', attributes: ['name'], required: false }
+
+// How many OTHER held posts each author of these posts has (the author hash is only used to count, never sent out)
+async function sameAuthorHeld(rows) {
+  const hashes = [...new Set(rows.map((row) => row.author_hash))]
+
+  if (hashes.length === 0) return new Map()
+
+  const counted = await Post.findAll({
+    attributes: ['author_hash', [fn('COUNT', col('id')), 'total']],
+    where: { status: 'held', author_hash: { [Op.in]: hashes } },
+    group: ['author_hash'],
+    raw: true
+  })
+
+  return new Map(counted.map((row) => [row.author_hash, Number(row.total)]))
+}
 
 function formatPostRow(row) {
   return {
@@ -114,96 +133,133 @@ function formatPostRow(row) {
   }
 }
 
-async function loadCounts() {
-  const result = await pool.query(
-    `SELECT
-       (SELECT COUNT(*)::int FROM posts WHERE status = 'held') AS held,
-       (SELECT COUNT(DISTINCT r.post_id)::int
-        FROM post_reports r
-        JOIN posts p ON p.id = r.post_id
-        WHERE r.status = 'open' AND p.status = 'published') AS reported`
-  )
+// Turns post rows (with their building) into flat rows that formatPostRow reads
+async function flattenPosts(instances) {
+  const rows = instances.map((instance) => instance.get({ plain: true }))
+  const held = await sameAuthorHeld(rows)
 
-  return { held: result.rows[0].held, reported: result.rows[0].reported }
+  return rows.map((row) => ({
+    ...row,
+    building_name: row.building ? row.building.name : null,
+    // the post itself is one of the held posts of its author when it is held
+    same_author_held: Math.max(0, (held.get(row.author_hash) || 0) - (row.status === 'held' ? 1 : 0))
+  }))
+}
+
+// Posts that are live and have at least one open report, most reported first (then the one reported longest ago).
+// One row per post: { post_id, report_count, last_reported_at }.
+async function reportedPostRows() {
+  return PostReport.findAll({
+    attributes: [
+      'post_id',
+      [fn('COUNT', col('post_reports.id')), 'report_count'],
+      [fn('MAX', col('post_reports.created_at')), 'last_reported_at']
+    ],
+    where: { status: 'open' },
+    include: [{ model: Post, as: 'post', attributes: [], required: true, where: { status: 'published' } }],
+    group: ['post_reports.post_id'],
+    order: [[fn('COUNT', col('post_reports.id')), 'DESC'], [fn('MAX', col('post_reports.created_at')), 'ASC'], ['post_id', 'ASC']],
+    raw: true
+  })
+}
+
+async function loadCounts() {
+  const [held, reported] = await Promise.all([
+    Post.count({ where: { status: 'held' } }),
+    PostReport.count({
+      distinct: true,
+      col: 'post_id',
+      where: { status: 'open' },
+      include: [{ model: Post, as: 'post', attributes: [], required: true, where: { status: 'published' } }]
+    })
+  ])
+
+  return { held, reported }
 }
 
 router.get('/queue', async (req, res) => {
   const query = validate(queueSchema, { ...req.query })
-  let rows
+  let items
+  let total
 
   if (query.tab === 'held') {
-    const result = await pool.query(
-      `SELECT ${POST_COLUMNS}, p.hold_reason, COUNT(*) OVER()::int AS total
-       FROM posts p
-       LEFT JOIN buildings b ON b.id = p.building_id
-       WHERE p.status = 'held'
-       ORDER BY p.created_at ASC, p.id ASC
-       LIMIT $1 OFFSET $2`,
-      [query.limit, query.offset]
-    )
+    const where = { status: 'held' }
 
-    rows = result.rows.map((row) => ({ row, item: { ...formatPostRow(row), holdReason: row.hold_reason } }))
+    const [count, found] = await Promise.all([
+      Post.count({ where }),
+      Post.findAll({
+        attributes: POST_COLUMNS,
+        where,
+        include: [withBuildingName],
+        order: [['created_at', 'ASC'], ['id', 'ASC']],
+        limit: query.limit,
+        offset: query.offset
+      })
+    ])
+
+    total = count
+    items = (await flattenPosts(found)).map((row) => ({ ...formatPostRow(row), holdReason: row.hold_reason }))
   } else if (query.tab === 'reported') {
-    const result = await pool.query(
-      `SELECT ${POST_COLUMNS}, r.report_count, r.reasons, r.last_reported_at, COUNT(*) OVER()::int AS total
-       FROM posts p
-       JOIN LATERAL (
-         SELECT COUNT(*)::int AS report_count,
-                MAX(created_at) AS last_reported_at,
-                (ARRAY_AGG(reason ORDER BY created_at DESC))[1:5] AS reasons
-         FROM post_reports
-         WHERE post_id = p.id AND status = 'open'
-       ) r ON r.report_count > 0
-       LEFT JOIN buildings b ON b.id = p.building_id
-       WHERE p.status = 'published'
-       ORDER BY r.report_count DESC, r.last_reported_at ASC, p.id ASC
-       LIMIT $1 OFFSET $2`,
-      [query.limit, query.offset]
-    )
+    const reported = await reportedPostRows()
+    const page = reported.slice(query.offset, query.offset + query.limit)
+    const ids = page.map((row) => row.post_id)
 
-    rows = result.rows.map((row) => ({
-      row,
-      item: {
-        ...formatPostRow(row),
-        reportCount: row.report_count,
-        reasons: row.reasons || [],
-        lastReportedAt: row.last_reported_at
-      }
+    total = reported.length
+
+    const [found, reports] = await Promise.all([
+      Post.findAll({ attributes: POST_COLUMNS, where: { id: { [Op.in]: ids } }, include: [withBuildingName] }),
+      PostReport.findAll({
+        attributes: ['post_id', 'reason'],
+        where: { post_id: { [Op.in]: ids }, status: 'open' },
+        order: [['created_at', 'DESC']],
+        raw: true
+      })
+    ])
+
+    const byId = new Map((await flattenPosts(found)).map((row) => [row.id, row]))
+
+    items = page.map((entry) => ({
+      ...formatPostRow(byId.get(entry.post_id)),
+      reportCount: Number(entry.report_count),
+      reasons: reports.filter((report) => report.post_id === entry.post_id).slice(0, 5).map((report) => report.reason),
+      lastReportedAt: entry.last_reported_at
     }))
   } else {
-    const result = await pool.query(
-      `SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
-              u.email AS actor_email, COUNT(*) OVER()::int AS total
-       FROM audit_logs a
-       LEFT JOIN users u ON u.id = a.actor_id
-       WHERE a.entity_type = 'post'
-       ORDER BY a.created_at DESC, a.id DESC
-       LIMIT $1 OFFSET $2`,
-      [query.limit, query.offset]
-    )
+    const where = { entity_type: 'post' }
 
-    rows = result.rows.map((row) => ({
-      row,
-      item: {
+    const [count, found] = await Promise.all([
+      AuditLog.count({ where }),
+      AuditLog.findAll({
+        attributes: ['id', 'action', 'entity_type', 'entity_id', 'details', 'created_at'],
+        where,
+        include: [{ model: User, as: 'actor', attributes: ['email'], required: false }],
+        order: [['created_at', 'DESC'], ['id', 'DESC']],
+        limit: query.limit,
+        offset: query.offset
+      })
+    ])
+
+    total = count
+    items = found
+      .map((instance) => instance.get({ plain: true }))
+      .map((row) => ({
         id: row.id,
         action: row.action,
         entityType: row.entity_type,
         entityId: row.entity_id,
         details: row.details || {},
-        actorEmail: row.actor_email,
+        actorEmail: row.actor ? row.actor.email : null,
         createdAt: row.created_at
-      }
-    }))
+      }))
   }
 
-  const total = rows.length > 0 ? rows[0].row.total : 0
   const counts = await loadCounts()
 
   return res.json({
     tab: query.tab,
-    items: rows.map((entry) => entry.item),
+    items,
     total,
-    hasMore: query.offset + rows.length < total,
+    hasMore: query.offset + items.length < total,
     counts
   })
 })
@@ -216,48 +272,31 @@ router.get('/queue', async (req, res) => {
 // A post needs a decision when it is held, or when it is live and has open reports.
 // ---------------------------------------------------------------
 async function withLockedPost(postId, staffUser, work) {
-  const client = await pool.connect()
+  return sequelize.transaction(async (transaction) => {
+    const post = await Post.findByPk(postId, {
+      attributes: ['id', 'status', 'author_hash', 'target', 'category'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
-  try {
-    await client.query('BEGIN')
-
-    const found = await client.query(
-      `SELECT p.id, p.status, p.author_hash, p.target, p.category,
-              EXISTS (SELECT 1 FROM post_reports r WHERE r.post_id = p.id AND r.status = 'open') AS has_open_reports
-       FROM posts p
-       WHERE p.id = $1
-       FOR UPDATE`,
-      [postId]
-    )
-
-    if (found.rowCount === 0) {
+    if (!post) {
       throw new AppError(404, 'NOT_FOUND', 'Post not found.')
     }
-
-    const post = found.rows[0]
 
     // A moderator cannot decide on their own post. This also means nobody can ban their own pseudonym.
     if (post.author_hash === authorHash(staffUser.id)) {
       throw new AppError(403, 'OWN_POST', 'You cannot moderate your own post.')
     }
 
-    const needsDecision = post.status === 'held' || (post.status === 'published' && post.has_open_reports)
+    const openReports = await PostReport.count({ where: { post_id: post.id, status: 'open' }, transaction })
+    const needsDecision = post.status === 'held' || (post.status === 'published' && openReports > 0)
 
     if (!needsDecision) {
       throw new AppError(409, 'ALREADY_HANDLED', 'This post was already handled. The list has been refreshed.')
     }
 
-    const result = await work(client, post)
-
-    await client.query('COMMIT')
-
-    return result
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return work(transaction, post)
+  })
 }
 
 // ---------------------------------------------------------------
@@ -270,20 +309,20 @@ router.post('/posts/:id/approve', async (req, res) => {
   // Set inside the transaction, used after it has committed
   let publishedNow = false
 
-  const result = await withLockedPost(req.params.id, req.user, async (client, post) => {
+  const result = await withLockedPost(req.params.id, req.user, async (transaction, post) => {
     const wasHeld = post.status === 'held'
 
     if (wasHeld) {
-      await client.query(`UPDATE posts SET status = 'published' WHERE id = $1`, [post.id])
+      await post.update({ status: 'published' }, { transaction })
       publishedNow = true
     }
 
-    const dismissed = await client.query(
-      `UPDATE post_reports SET status = 'dismissed' WHERE post_id = $1 AND status = 'open'`,
-      [post.id]
+    const [dismissed] = await PostReport.update(
+      { status: 'dismissed' },
+      { where: { post_id: post.id, status: 'open' }, transaction }
     )
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'approve_post',
       entityType: 'post',
@@ -292,7 +331,7 @@ router.post('/posts/:id/approve', async (req, res) => {
         target: post.target,
         category: post.category,
         outcome: wasHeld ? 'published' : 'kept',
-        dismissedReports: dismissed.rowCount
+        dismissedReports: dismissed
       }
     })
 
@@ -317,18 +356,20 @@ router.post('/posts/:id/reject', async (req, res) => {
 
   const reason = parseReason(req.body)
 
-  const result = await withLockedPost(req.params.id, req.user, async (client, post) => {
-    await client.query(`UPDATE posts SET status = 'rejected' WHERE id = $1`, [post.id])
+  const result = await withLockedPost(req.params.id, req.user, async (transaction, post) => {
+    const previousStatus = post.status
 
-    const actioned = await client.query(
-      `UPDATE post_reports SET status = 'actioned' WHERE post_id = $1 AND status = 'open'`,
-      [post.id]
+    await post.update({ status: 'rejected' }, { transaction })
+
+    const [actioned] = await PostReport.update(
+      { status: 'actioned' },
+      { where: { post_id: post.id, status: 'open' }, transaction }
     )
 
-     // A rejected post no longer counts in its issue
-    await refreshClustersOfPosts(client, [post.id])
+    // A rejected post no longer counts in its issue
+    await refreshClustersOfPosts(transaction, [post.id])
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'reject_post',
       entityType: 'post',
@@ -336,9 +377,9 @@ router.post('/posts/:id/reject', async (req, res) => {
       details: {
         target: post.target,
         category: post.category,
-        previousStatus: post.status,
+        previousStatus,
         reason,
-        closedReports: actioned.rowCount
+        closedReports: actioned
       }
     })
 
@@ -361,35 +402,39 @@ router.post('/posts/:id/ban', async (req, res) => {
 
   const reason = parseReason(req.body, { required: true })
 
-  const result = await withLockedPost(req.params.id, req.user, async (client, post) => {
-    const banned = await client.query(
-      `INSERT INTO banned_pseudonyms (author_hash, reason, banned_by)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (author_hash) DO NOTHING
-       RETURNING author_hash`,
-      [post.author_hash, reason, req.user.id]
+  const result = await withLockedPost(req.params.id, req.user, async (transaction, post) => {
+    const [, created] = await BannedPseudonym.findOrCreate({
+      where: { author_hash: post.author_hash },
+      defaults: { reason, banned_by: req.user.id },
+      transaction
+    })
+
+    // This post, and every OTHER held post of the same pseudonym, are rejected
+    const [, rejected] = await Post.update(
+      { status: 'rejected' },
+      {
+        where: {
+          [Op.and]: [
+            { status: { [Op.in]: ['held', 'published'] } },
+            { [Op.or]: [{ id: post.id }, { author_hash: post.author_hash, status: 'held' }] }
+          ]
+        },
+        returning: true,
+        transaction
+      }
     )
 
-    const rejected = await client.query(
-      `UPDATE posts
-       SET status = 'rejected'
-       WHERE (id = $2 OR (author_hash = $1 AND status = 'held'))
-         AND status IN ('held', 'published')
-       RETURNING id`,
-      [post.author_hash, post.id]
+    const rejectedIds = rejected.map((row) => row.id)
+
+    // Rejected posts no longer count in their issues
+    await refreshClustersOfPosts(transaction, rejectedIds)
+
+    await PostReport.update(
+      { status: 'actioned' },
+      { where: { status: 'open', post_id: { [Op.in]: rejectedIds } }, transaction }
     )
 
-    const rejectedIds = rejected.rows.map((row) => row.id)
-    
-     // Rejected posts no longer count in their issues
-    await refreshClustersOfPosts(client, rejectedIds)
-    
-    await client.query(
-      `UPDATE post_reports SET status = 'actioned' WHERE status = 'open' AND post_id = ANY($1::uuid[])`,
-      [rejectedIds]
-    )
-
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'ban_pseudonym',
       entityType: 'post',
@@ -399,7 +444,7 @@ router.post('/posts/:id/ban', async (req, res) => {
         category: post.category,
         reason,
         rejectedPosts: rejectedIds.length,
-        alreadyBanned: banned.rowCount === 0
+        alreadyBanned: !created
       }
     })
 
@@ -439,25 +484,39 @@ function summarizeIssue(issue) {
 }
 
 router.get('/duplicates', async (req, res) => {
-  const found = await pool.query(
-    `SELECT c.id, c.title, c.status, c.target, c.building_id, b.name AS building_name,
-            s.reports, s.first_reported, s.texts
-     FROM clusters c
-     LEFT JOIN buildings b ON b.id = c.building_id
-     JOIN LATERAL (
-       SELECT COUNT(*)::int AS reports,
-              MIN(p.created_at) AS first_reported,
-              (ARRAY_AGG(p.content ORDER BY p.created_at DESC))[1:20] AS texts
-       FROM posts p
-       WHERE p.cluster_id = c.id AND p.status = 'published'
-     ) s ON s.reports > 0
-     WHERE c.status <> 'resolved'
-     ORDER BY c.updated_at DESC
-     LIMIT $1`,
-    [MAX_DUPLICATE_ISSUES]
-  )
+  const found = await Cluster.findAll({
+    attributes: ['id', 'title', 'status', 'target', 'building_id', 'report_count', 'first_reported_at'],
+    where: { status: { [Op.ne]: 'resolved' }, report_count: { [Op.gt]: 0 } },
+    include: [withBuildingName],
+    order: [['updated_at', 'DESC']],
+    limit: MAX_DUPLICATE_ISSUES
+  })
 
-  const issues = found.rows.map((row) => ({ ...row, document: row.texts.join(' ') }))
+  // The newest 20 published posts of each issue are its "document"
+  const texts = await Post.findAll({
+    attributes: ['cluster_id', 'content'],
+    where: { cluster_id: { [Op.in]: found.map((row) => row.id) }, status: 'published' },
+    order: [['created_at', 'DESC']],
+    raw: true
+  })
+
+  const documents = new Map()
+
+  for (const row of texts) {
+    const list = documents.get(row.cluster_id) || []
+    if (list.length < 20) list.push(row.content)
+    documents.set(row.cluster_id, list)
+  }
+
+  const issues = found
+    .map((instance) => instance.get({ plain: true }))
+    .map((row) => ({
+      ...row,
+      building_name: row.building ? row.building.name : null,
+      reports: row.report_count,
+      first_reported: row.first_reported_at,
+      document: (documents.get(row.id) || []).join(' ')
+    }))
 
   const sameSpot = (a, b) =>
     (a.building_id && a.building_id === b.building_id) || a.target.toLowerCase() === b.target.toLowerCase()
@@ -502,4 +561,5 @@ router.get('/duplicates', async (req, res) => {
     minSimilarity: DUPLICATE_MIN_SIMILARITY
   })
 })
+
 export default router

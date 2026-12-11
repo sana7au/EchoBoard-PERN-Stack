@@ -1,7 +1,7 @@
 import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
-import pool from './db/pool.js'
+import sequelize from './db/sequelize.js'
 import config from './config/env.js'
 import authRouter from './routes/auth.js'
 import testRouter from './routes/test.js'
@@ -56,13 +56,13 @@ app.use(express.json({ limit: '100kb' }))
 // Health check route
 app.get('/api/health', async (req, res) => {
   try {
-    const result = await pool.query('SELECT NOW()')
+    const result = await sequelize.authenticate()
 
     res.status(200).json({
       status: 'success',
       message: 'EchoBoard server is running',
       database: 'connected',
-      time: result.rows[0].now
+      time: new Date().toISOString()
     })
   } catch (error) {
     console.error('Database connection error:', error.message)
