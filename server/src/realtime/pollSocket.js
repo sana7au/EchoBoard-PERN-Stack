@@ -1,5 +1,4 @@
 import { Server } from 'socket.io'
-import pool from '../db/pool.js'
 import config from '../config/env.js'
 import { AppError } from '../middleware/errors.js'
 import { loadResults } from '../utils/pollResults.js'
@@ -35,7 +34,7 @@ async function sendUpdate(pollId) {
   // Nobody is watching this poll: no need to ask the database
   if (!members || members.size === 0) return
 
-  const results = await loadResults(pool, pollId)
+  const results = await loadResults(pollId)
 
   // A hidden poll says nothing while it is open
   if (!results.visible) return
@@ -103,7 +102,7 @@ export function attachPollSocket(httpServer) {
         }
 
         // Throws NOT_FOUND for a poll that does not exist
-        const results = await loadResults(pool, pollId)
+        const results = await loadResults(pollId)
 
         socket.join(room)
         return reply({ ok: true, results })

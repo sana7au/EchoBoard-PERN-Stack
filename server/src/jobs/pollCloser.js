@@ -1,5 +1,6 @@
 import cron from 'node-cron'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import { Poll } from '../db/models.js'
 import { publishPollUpdate } from '../realtime/pollSocket.js'
 
 // Moves polls through their life: upcoming -> open -> closed.
@@ -8,27 +9,31 @@ import { publishPollUpdate } from '../realtime/pollSocket.js'
 // It also tells everyone watching a poll (Socket.io) when it opens or closes. That is the moment a poll that
 // hid its results shows them.
 export async function updatePollStatuses() {
+  const now = new Date()
+
   // A poll whose start time has come (and has not ended yet) opens
-  const opened = await pool.query(
-    `UPDATE polls
-     SET status = 'open'
-     WHERE status = 'upcoming' AND opens_at <= NOW() AND closes_at > NOW()
-     RETURNING id`
+  const [openedCount, openedRows] = await Poll.update(
+    { status: 'open' },
+    {
+      where: { status: 'upcoming', opens_at: { [Op.lte]: now }, closes_at: { [Op.gt]: now } },
+      returning: true
+    }
   )
 
   // A poll whose closing time has passed closes (this includes an upcoming poll that was never opened)
-  const closed = await pool.query(
-    `UPDATE polls
-     SET status = 'closed'
-     WHERE status <> 'closed' AND closes_at <= NOW()
-     RETURNING id`
+  const [closedCount, closedRows] = await Poll.update(
+    { status: 'closed' },
+    {
+      where: { status: { [Op.ne]: 'closed' }, closes_at: { [Op.lte]: now } },
+      returning: true
+    }
   )
 
   return {
-    opened: opened.rowCount,
-    closed: closed.rowCount,
-    openedIds: opened.rows.map((row) => row.id),
-    closedIds: closed.rows.map((row) => row.id)
+    opened: openedCount,
+    closed: closedCount,
+    openedIds: openedRows.map((row) => row.id),
+    closedIds: closedRows.map((row) => row.id)
   }
 }
 

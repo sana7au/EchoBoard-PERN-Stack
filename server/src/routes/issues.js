@@ -1,12 +1,23 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import {
+  Building,
+  Cluster,
+  ClusterStatusHistory,
+  ClusterVote,
+  Department,
+  OfficialResponse,
+  Post
+} from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 import { attachViewer, checkNotBanned, requireAdmin, requireAuth, requireStaff, requireStudent } from '../middleware/auth.js'
 import { cleanText } from '../utils/mask.js'
 import { writeAudit } from '../utils/audit.js'
 import { makeTitle, topKeywords } from '../utils/cluster.js'
 import { refreshClusterStats } from '../utils/clusterPost.js'
+import { withLock } from '../utils/mutex.js'
 
 const router = Router()
 
@@ -74,8 +85,7 @@ const mergeSchema = z.object({
 
 const splitSchema = z.object({
   postIds: z.array(uuidField).min(1).max(100),
-  note: z.string().max(200).optional() 
-
+  note: z.string().max(200).optional()
 })
 
 const statusSchema = z.object({
@@ -150,53 +160,29 @@ function parseBody(schema, body, messages = FIELD_MESSAGES) {
 // ---------------------------------------------------------------
 // Reading issues
 //
-// Every number is worked out from the PUBLISHED posts of the issue, every time (not from the stored columns),
-// so the stats always match the posts inside it. An issue with no published post left is hidden.
-// $1 is the viewer's activity hash (or NULL for a visitor): it only answers "did I say me too?".
-// No author hash is read anywhere in this file.
+// The numbers of an issue (reports, average sentiment, first and last report) are stored on the cluster row and
+// recalculated from its PUBLISHED posts by refreshClusterStats every time a post joins, leaves, is edited or
+// is removed, so they always match the posts inside it. An issue with no published post left is hidden.
+// This week / last week are worked out from the posts for the issues that are on the page.
+// The viewer's activity hash only answers "did I say me too?". No author hash is read anywhere in this file.
 // ---------------------------------------------------------------
-const ISSUE_SELECT = `
-  SELECT c.id, c.title, c.category, c.target, c.status, c.updated_at,
-         c.building_id, b.name AS building_name,
-         c.department_id, d.name AS department_name,
-         s.reports, s.avg_sentiment, s.first_reported_at, s.last_reported_at, s.this_week, s.last_week,
-         v.supporters, v.supported,
-         h.acknowledged_at, h.resolved_at,
-         COUNT(*) OVER()::int AS total
-  FROM clusters c
-  LEFT JOIN buildings b ON b.id = c.building_id
-  LEFT JOIN departments d ON d.id = c.department_id
-  JOIN LATERAL (
-    SELECT COUNT(*)::int AS reports,
-           AVG(p.sentiment_score) AS avg_sentiment,
-           MIN(p.created_at) AS first_reported_at,
-           MAX(p.created_at) AS last_reported_at,
-           COUNT(*) FILTER (WHERE p.created_at > NOW() - INTERVAL '7 days')::int AS this_week,
-           COUNT(*) FILTER (
-             WHERE p.created_at <= NOW() - INTERVAL '7 days' AND p.created_at > NOW() - INTERVAL '14 days'
-           )::int AS last_week
-    FROM posts p
-    WHERE p.cluster_id = c.id AND p.status = 'published'
-  ) s ON s.reports > 0
-  LEFT JOIN LATERAL (
-    SELECT COUNT(*)::int AS supporters,
-           COALESCE(BOOL_OR(cv.activity_hash = $1::text), FALSE) AS supported
-    FROM cluster_votes cv
-    WHERE cv.cluster_id = c.id
-  ) v ON TRUE
-  LEFT JOIN LATERAL (
-    SELECT MIN(sh.changed_at) FILTER (WHERE sh.new_status = 'acknowledged') AS acknowledged_at,
-           MAX(sh.changed_at) FILTER (WHERE sh.new_status = 'resolved') AS resolved_at
-    FROM cluster_status_history sh
-    WHERE sh.cluster_id = c.id
-  ) h ON TRUE`
+function assertIssueId(id) {
+  if (!UUID_PATTERN.test(id)) {
+    throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
+  }
+}
+
+const withPlaces = [
+  { model: Building, as: 'building', attributes: ['name'], required: false },
+  { model: Department, as: 'department', attributes: ['name'], required: false }
+]
 
 const ORDER_BY = {
-  recent: 's.last_reported_at DESC, c.id DESC',
-  supported: 'v.supporters DESC, s.reports DESC, c.id DESC',
-  reports: 's.reports DESC, s.last_reported_at DESC, c.id DESC',
+  recent: [['last_reported_at', 'DESC'], ['id', 'DESC']],
+  supported: [['supporter_count', 'DESC'], ['report_count', 'DESC'], ['id', 'DESC']],
+  reports: [['report_count', 'DESC'], ['last_reported_at', 'DESC'], ['id', 'DESC']],
   // The Wall of fixes: the newest fix first. Issues that are not resolved have no date, so they go last.
-  resolved: 'h.resolved_at DESC NULLS LAST, c.id DESC'
+  resolved: [['resolved_at', 'DESC NULLS LAST'], ['id', 'DESC']]
 }
 
 function sentimentFor(average) {
@@ -228,7 +214,6 @@ function timelineFor(row) {
   }
 }
 
-
 function formatIssue(row) {
   const average = Math.round(row.avg_sentiment * 1000) / 1000
 
@@ -240,10 +225,10 @@ function formatIssue(row) {
     status: row.status,
     // The statuses an admin can move this issue to (the stepper and the admin buttons use it)
     nextStatuses: TRANSITIONS[row.status] || [],
-    building: row.building_id ? { id: row.building_id, name: row.building_name } : null,
-    department: row.department_id ? { id: row.department_id, name: row.department_name } : null,
+    building: row.building_id ? { id: row.building_id, name: row.building ? row.building.name : null } : null,
+    department: row.department_id ? { id: row.department_id, name: row.department ? row.department.name : null } : null,
     stats: {
-      reports: row.reports,
+      reports: row.report_count,
       avgSentiment: average,
       sentiment: sentimentFor(average),
       firstReportedAt: row.first_reported_at,
@@ -255,51 +240,96 @@ function formatIssue(row) {
     // Response time and resolution time (see timelineFor)
     timeline: timelineFor(row),
     // The me-too count of the issue. supported is true only for the signed-in viewer's own me-too.
-    supporters: row.supporters,
+    supporters: row.supporter_count,
     supported: row.supported,
     updatedAt: row.updated_at
   }
 }
 
+const ISSUE_COLUMNS = [
+  'id', 'title', 'category', 'target', 'status', 'updated_at', 'building_id', 'department_id',
+  'report_count', 'avg_sentiment', 'first_reported_at', 'last_reported_at',
+  'supporter_count', 'acknowledged_at', 'resolved_at'
+]
+
+// Adds this week / last week and the viewer's own me-too to the issues of one page
+async function withExtras(rows, viewer) {
+  if (rows.length === 0) return []
+
+  const ids = rows.map((row) => row.id)
+  const now = Date.now()
+  const day = 24 * 60 * 60 * 1000
+
+  const weekly = async (where) => {
+    const counted = await Post.findAll({
+      attributes: ['cluster_id', [sequelize.fn('COUNT', sequelize.col('id')), 'total']],
+      where: { cluster_id: { [Op.in]: ids }, status: 'published', ...where },
+      group: ['cluster_id'],
+      raw: true
+    })
+
+    return new Map(counted.map((row) => [row.cluster_id, Number(row.total)]))
+  }
+
+  const [thisWeek, lastWeek, votes] = await Promise.all([
+    weekly({ created_at: { [Op.gt]: new Date(now - 7 * day) } }),
+    weekly({ created_at: { [Op.lte]: new Date(now - 7 * day), [Op.gt]: new Date(now - 14 * day) } }),
+    viewer
+      ? ClusterVote.findAll({
+          attributes: ['cluster_id'],
+          where: { cluster_id: { [Op.in]: ids }, activity_hash: viewer.activityHash },
+          raw: true
+        })
+      : []
+  ])
+
+  const supported = new Set(votes.map((row) => row.cluster_id))
+
+  return rows.map((row) => ({
+    ...row,
+    this_week: thisWeek.get(row.id) || 0,
+    last_week: lastWeek.get(row.id) || 0,
+    supported: supported.has(row.id)
+  }))
+}
+
 // ---------------------------------------------------------------
 // GET /api/issues?status=&sort=&category=&buildingId=&limit=&offset=   (public)
 //   status: all (default), active (not resolved), open, acknowledged, in_progress, resolved
-//   sort:   recent (newest report first), supported (most me-toos), reports (most reports)
+//   sort:   recent (newest report first), supported (most me-toos), reports (most reports), resolved
 // ---------------------------------------------------------------
 router.get('/', attachViewer, async (req, res) => {
   const query = parseListQuery(req.query)
 
-  const params = [req.viewer ? req.viewer.activityHash : null]
-  const add = (value) => {
-    params.push(value)
-    return `$${params.length}`
-  }
+  const where = { report_count: { [Op.gt]: 0 } }
 
-  const where = []
+  if (query.status === 'active') where.status = { [Op.ne]: 'resolved' }
+  else if (query.status !== 'all') where.status = query.status
 
-  if (query.status === 'active') where.push(`c.status <> 'resolved'`)
-  else if (query.status !== 'all') where.push(`c.status = ${add(query.status)}`)
+  if (query.category) where.category = query.category
+  if (query.buildingId) where.building_id = query.buildingId
 
-  if (query.category) where.push(`c.category = ${add(query.category)}`)
-  if (query.buildingId) where.push(`c.building_id = ${add(query.buildingId)}`)
+  const [total, found] = await Promise.all([
+    Cluster.count({ where }),
+    Cluster.findAll({
+      attributes: ISSUE_COLUMNS,
+      where,
+      include: withPlaces,
+      order: ORDER_BY[query.sort],
+      limit: query.limit,
+      offset: query.offset
+    })
+  ])
 
-  const limitRef = add(query.limit)
-  const offsetRef = add(query.offset)
-
-  const result = await pool.query(
-    `${ISSUE_SELECT}
-     WHERE ${where.length > 0 ? where.join(' AND ') : 'TRUE'}
-     ORDER BY ${ORDER_BY[query.sort]}
-     LIMIT ${limitRef} OFFSET ${offsetRef}`,
-    params
+  const rows = await withExtras(
+    found.map((row) => row.get({ plain: true })),
+    req.viewer
   )
 
-  const total = result.rows.length > 0 ? result.rows[0].total : 0
-
   return res.json({
-    issues: result.rows.map(formatIssue),
+    issues: rows.map(formatIssue),
     total,
-    hasMore: query.offset + result.rows.length < total,
+    hasMore: query.offset + rows.length < total,
     serverTime: new Date().toISOString()
   })
 })
@@ -313,69 +343,68 @@ router.get('/', attachViewer, async (req, res) => {
 router.get('/:id', attachViewer, async (req, res) => {
   assertIssueId(req.params.id)
 
-  const found = await pool.query(`${ISSUE_SELECT} WHERE c.id = $2`, [
-    req.viewer ? req.viewer.activityHash : null,
-    req.params.id
-  ])
+  const found = await Cluster.findOne({
+    attributes: ISSUE_COLUMNS,
+    where: { id: req.params.id, report_count: { [Op.gt]: 0 } },
+    include: withPlaces
+  })
 
-  if (found.rowCount === 0) {
+  if (!found) {
     throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
   }
 
   const [posts, history, responses] = await Promise.all([
-    pool.query(
-      `SELECT p.id, p.category, p.target, p.rating, p.content, p.sentiment_label, p.floor, p.room,
-              b.name AS building_name, p.created_at
-       FROM posts p
-       LEFT JOIN buildings b ON b.id = p.building_id
-       WHERE p.cluster_id = $1 AND p.status = 'published'
-       ORDER BY p.created_at DESC, p.id DESC
-       LIMIT ${DETAIL_POST_LIMIT}`,
-      [req.params.id]
-    ),
-    pool.query(
-      `SELECT id, old_status, new_status, note, changed_at, (changed_by IS NOT NULL) AS by_staff
-       FROM cluster_status_history
-       WHERE cluster_id = $1
-       ORDER BY changed_at ASC, id ASC`,
-      [req.params.id]
-    ),
-    pool.query(
-      `SELECT id, body, created_at
-       FROM official_responses
-       WHERE cluster_id = $1
-       ORDER BY created_at ASC, id ASC`,
-      [req.params.id]
-    )
+    Post.findAll({
+      attributes: ['id', 'category', 'target', 'rating', 'content', 'sentiment_label', 'floor', 'room', 'created_at'],
+      where: { cluster_id: req.params.id, status: 'published' },
+      include: [{ model: Building, as: 'building', attributes: ['name'], required: false }],
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: DETAIL_POST_LIMIT
+    }),
+    ClusterStatusHistory.findAll({
+      attributes: ['id', 'old_status', 'new_status', 'note', 'changed_at', 'changed_by'],
+      where: { cluster_id: req.params.id },
+      order: [['changed_at', 'ASC'], ['id', 'ASC']],
+      raw: true
+    }),
+    OfficialResponse.findAll({
+      attributes: ['id', 'body', 'created_at'],
+      where: { cluster_id: req.params.id },
+      order: [['created_at', 'ASC'], ['id', 'ASC']],
+      raw: true
+    })
   ])
 
-  const issue = formatIssue(found.rows[0])
+  const [row] = await withExtras([found.get({ plain: true })], req.viewer)
+  const issue = formatIssue(row)
 
   return res.json({
     issue,
-    posts: posts.rows.map((row) => ({
-      id: row.id,
-      category: row.category,
-      target: row.target,
-      rating: row.rating,
-      content: row.content,
-      sentiment: row.sentiment_label,
-      buildingName: row.building_name,
-      floor: row.floor,
-      room: row.room,
-      createdAt: row.created_at
-    })),
-    postsShown: posts.rowCount,
+    posts: posts
+      .map((post) => post.get({ plain: true }))
+      .map((post) => ({
+        id: post.id,
+        category: post.category,
+        target: post.target,
+        rating: post.rating,
+        content: post.content,
+        sentiment: post.sentiment_label,
+        buildingName: post.building ? post.building.name : null,
+        floor: post.floor,
+        room: post.room,
+        createdAt: post.created_at
+      })),
+    postsShown: posts.length,
     postsTotal: issue.stats.reports,
-    history: history.rows.map((row) => ({
-      id: row.id,
-      oldStatus: row.old_status,
-      newStatus: row.new_status,
-      note: row.note,
-      changedAt: row.changed_at,
-      byStaff: row.by_staff
+    history: history.map((entry) => ({
+      id: entry.id,
+      oldStatus: entry.old_status,
+      newStatus: entry.new_status,
+      note: entry.note,
+      changedAt: entry.changed_at,
+      byStaff: entry.changed_by !== null
     })),
-    responses: responses.rows.map((row) => ({ id: row.id, body: row.body, createdAt: row.created_at })),
+    responses: responses.map((entry) => ({ id: entry.id, body: entry.body, createdAt: entry.created_at })),
     serverTime: new Date().toISOString()
   })
 })
@@ -389,42 +418,38 @@ router.post('/:id/upvote', voterGuards, async (req, res) => {
   assertIssueId(req.params.id)
 
   // The issue must exist and still have a published post (the same rule as the list)
-  const issue = await pool.query(
-    `SELECT c.id
-     FROM clusters c
-     WHERE c.id = $1
-       AND EXISTS (SELECT 1 FROM posts p WHERE p.cluster_id = c.id AND p.status = 'published')`,
-    [req.params.id]
-  )
+  const issue = await Cluster.findOne({
+    attributes: ['id'],
+    where: { id: req.params.id, report_count: { [Op.gt]: 0 } },
+    raw: true
+  })
 
-  if (issue.rowCount === 0) {
+  if (!issue) {
     throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
   }
 
-  let inserted
+  let inserted = true
 
   try {
-    inserted = await pool.query(
-      `INSERT INTO cluster_votes (cluster_id, activity_hash)
-       VALUES ($1, $2)
-       ON CONFLICT DO NOTHING
-       RETURNING cluster_id`,
-      [req.params.id, req.activityHash]
-    )
+    // The vote and the stored supporter count change together, or not at all
+    await sequelize.transaction(async (transaction) => {
+      await ClusterVote.create({ cluster_id: issue.id, activity_hash: req.activityHash }, { transaction })
+      await Cluster.increment('supporter_count', { by: 1, where: { id: issue.id }, transaction })
+    })
   } catch (error) {
-    // The issue was merged away a moment ago
-    if (error.code === '23503') {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      inserted = false
+    } else if (error.name === 'SequelizeForeignKeyConstraintError') {
+      // The issue was merged away a moment ago
       throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
+    } else {
+      throw error
     }
-    throw error
   }
 
-  const count = await pool.query('SELECT COUNT(*)::int AS supporters FROM cluster_votes WHERE cluster_id = $1', [
-    req.params.id
-  ])
-  const supporters = count.rows[0].supporters
+  const supporters = await ClusterVote.count({ where: { cluster_id: issue.id } })
 
-  if (inserted.rowCount === 0) {
+  if (!inserted) {
     throw new AppError(409, 'ALREADY_SUPPORTED', 'You already said me too on this issue.', { supporters })
   }
 
@@ -432,13 +457,12 @@ router.post('/:id/upvote', voterGuards, async (req, res) => {
 })
 
 // ---------------------------------------------------------------
-// Merge and split share the same start: one transaction, the clustering lock, and row locks.
+// Merge, split and status changes share the same start: one transaction under the clustering lock.
 // The clustering lock is the same one the clustering engine takes (utils/clusterPost.js), so a post that is
 // being grouped at this moment cannot land in an issue that is deleted in the same breath.
 // ---------------------------------------------------------------
-async function beginIssueWork(client) {
-  await client.query('BEGIN')
-  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', ['cluster-engine'])
+function inIssueWork(work) {
+  return withLock('cluster-engine', () => sequelize.transaction(work))
 }
 
 // ---------------------------------------------------------------
@@ -457,24 +481,18 @@ router.post('/merge', staffGuards, async (req, res) => {
     throw new AppError(400, 'VALIDATION_ERROR', 'Choose two different issues.', { field: 'targetId' })
   }
 
-  const client = await pool.connect()
-  let result
-
-  try {
-    await beginIssueWork(client)
-
+  const result = await inIssueWork(async (transaction) => {
     // Both rows are locked in id order, so two moderators merging the same pair cannot deadlock
-    const locked = await client.query(
-      `SELECT id, title, status
-       FROM clusters
-       WHERE id = ANY($1::uuid[])
-       ORDER BY id
-       FOR UPDATE`,
-      [[data.sourceId, data.targetId]]
-    )
+    const locked = await Cluster.findAll({
+      attributes: ['id', 'title', 'status'],
+      where: { id: { [Op.in]: [data.sourceId, data.targetId] } },
+      order: [['id', 'ASC']],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
-    const source = locked.rows.find((row) => row.id === data.sourceId)
-    const target = locked.rows.find((row) => row.id === data.targetId)
+    const source = locked.find((row) => row.id === data.sourceId)
+    const target = locked.find((row) => row.id === data.targetId)
 
     if (!source || !target) {
       throw new AppError(404, 'NOT_FOUND', 'One of the issues was not found. It may have been merged already.')
@@ -484,28 +502,34 @@ router.post('/merge', staffGuards, async (req, res) => {
       throw new AppError(409, 'ISSUE_RESOLVED', 'A resolved issue is closed, so it cannot be merged.')
     }
 
-    const moved = await client.query('UPDATE posts SET cluster_id = $1 WHERE cluster_id = $2 RETURNING id', [
-      target.id,
-      source.id
-    ])
+    const [movedPosts] = await Post.update({ cluster_id: target.id }, { where: { cluster_id: source.id }, transaction })
 
-    await client.query(
-      `INSERT INTO cluster_votes (cluster_id, activity_hash, created_at)
-       SELECT $1, activity_hash, created_at
-       FROM cluster_votes
-       WHERE cluster_id = $2
-       ON CONFLICT DO NOTHING`,
-      [target.id, source.id]
-    )
+    // The me-toos move too. A person who supported both issues keeps one (duplicates are ignored).
+    const sourceVotes = await ClusterVote.findAll({
+      attributes: ['activity_hash', 'created_at'],
+      where: { cluster_id: source.id },
+      raw: true,
+      transaction
+    })
 
-    await client.query('UPDATE official_responses SET cluster_id = $1 WHERE cluster_id = $2', [target.id, source.id])
+    if (sourceVotes.length > 0) {
+      await ClusterVote.bulkCreate(
+        sourceVotes.map((vote) => ({ cluster_id: target.id, activity_hash: vote.activity_hash, created_at: vote.created_at })),
+        { ignoreDuplicates: true, transaction }
+      )
+    }
+
+    await OfficialResponse.update({ cluster_id: target.id }, { where: { cluster_id: source.id }, transaction })
 
     // The source issue's votes and history go with it (ON DELETE CASCADE). Its posts already moved out.
-    await client.query('DELETE FROM clusters WHERE id = $1', [source.id])
+    await Cluster.destroy({ where: { id: source.id }, transaction })
 
-    await refreshClusterStats(client, target.id)
+    const supporters = await ClusterVote.count({ where: { cluster_id: target.id }, transaction })
+    await Cluster.update({ supporter_count: supporters }, { where: { id: target.id }, transaction })
 
-    await writeAudit(client, {
+    await refreshClusterStats(transaction, target.id)
+
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'merge_issues',
       entityType: 'issue',
@@ -514,20 +538,13 @@ router.post('/merge', staffGuards, async (req, res) => {
         sourceId: source.id,
         sourceTitle: source.title,
         targetTitle: target.title,
-        movedPosts: moved.rowCount,
+        movedPosts,
         note: data.note || ''
       }
     })
 
-    await client.query('COMMIT')
-
-    result = { issueId: target.id, movedPosts: moved.rowCount }
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return { issueId: target.id, movedPosts }
+  })
 
   return res.json({ message: `Issues merged. ${result.movedPosts} ${result.movedPosts === 1 ? 'post' : 'posts'} moved.`, ...result })
 })
@@ -546,41 +563,32 @@ router.post('/:id/split', staffGuards, async (req, res) => {
     throw new AppError(400, 'VALIDATION_ERROR', 'Each post can only be chosen once.', { field: 'postIds' })
   }
 
-  const client = await pool.connect()
-  let result
+  const result = await inIssueWork(async (transaction) => {
+    const issue = await Cluster.findByPk(req.params.id, {
+      attributes: ['id', 'title', 'status', 'department_id', 'building_id'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
-  try {
-    await beginIssueWork(client)
-
-    const found = await client.query(
-      `SELECT id, title, status, department_id, building_id
-       FROM clusters
-       WHERE id = $1
-       FOR UPDATE`,
-      [req.params.id]
-    )
-
-    if (found.rowCount === 0) {
+    if (!issue) {
       throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
     }
-
-    const issue = found.rows[0]
 
     if (issue.status === 'resolved') {
       throw new AppError(409, 'ISSUE_RESOLVED', 'A resolved issue is closed, so it cannot be split.')
     }
 
     // The published posts of this issue, oldest first
-    const posts = await client.query(
-      `SELECT id, target, category, content, department_id, building_id, created_at
-       FROM posts
-       WHERE cluster_id = $1 AND status = 'published'
-       ORDER BY created_at ASC, id ASC`,
-      [issue.id]
-    )
+    const posts = await Post.findAll({
+      attributes: ['id', 'target', 'category', 'content', 'department_id', 'building_id', 'created_at'],
+      where: { cluster_id: issue.id, status: 'published' },
+      order: [['created_at', 'ASC'], ['id', 'ASC']],
+      raw: true,
+      transaction
+    })
 
     const chosen = new Set(data.postIds)
-    const moving = posts.rows.filter((post) => chosen.has(post.id))
+    const moving = posts.filter((post) => chosen.has(post.id))
 
     if (moving.length !== chosen.size) {
       throw new AppError(400, 'VALIDATION_ERROR', 'One of the chosen posts is not part of this issue.', {
@@ -588,7 +596,7 @@ router.post('/:id/split', staffGuards, async (req, res) => {
       })
     }
 
-    if (moving.length === posts.rowCount) {
+    if (moving.length === posts.length) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Leave at least one post in the original issue.', {
         field: 'postIds'
       })
@@ -601,36 +609,32 @@ router.post('/:id/split', staffGuards, async (req, res) => {
       { exclude: [first.target], limit: 3 }
     )
 
-    const created = await client.query(
-      `INSERT INTO clusters (title, category, target, status, department_id, building_id, first_reported_at)
-       VALUES ($1, $2, $3, 'open', $4, $5, $6)
-       RETURNING id, title`,
-      [
-        makeTitle(first.target, keywords),
-        first.category,
-        first.target,
-        first.department_id || issue.department_id || null,
-        first.building_id || issue.building_id || null,
-        first.created_at
-      ]
+    const newIssue = await Cluster.create(
+      {
+        title: makeTitle(first.target, keywords),
+        category: first.category,
+        target: first.target,
+        status: 'open',
+        department_id: first.department_id || issue.department_id || null,
+        building_id: first.building_id || issue.building_id || null,
+        first_reported_at: first.created_at
+      },
+      { transaction }
     )
 
-    const newIssue = created.rows[0]
-
-    await client.query('UPDATE posts SET cluster_id = $1 WHERE id = ANY($2::uuid[])', [newIssue.id, data.postIds])
+    await Post.update({ cluster_id: newIssue.id }, { where: { id: { [Op.in]: data.postIds } }, transaction })
 
     const note = `Split from "${issue.title}"${data.note ? `. ${data.note}` : ''}`
 
-    await client.query(
-      `INSERT INTO cluster_status_history (cluster_id, old_status, new_status, note, changed_by)
-       VALUES ($1, NULL, 'open', $2, $3)`,
-      [newIssue.id, note, req.user.id]
+    await ClusterStatusHistory.create(
+      { cluster_id: newIssue.id, old_status: null, new_status: 'open', note, changed_by: req.user.id },
+      { transaction }
     )
 
-    await refreshClusterStats(client, issue.id)
-    await refreshClusterStats(client, newIssue.id)
+    await refreshClusterStats(transaction, issue.id)
+    await refreshClusterStats(transaction, newIssue.id)
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'split_issue',
       entityType: 'issue',
@@ -644,15 +648,8 @@ router.post('/:id/split', staffGuards, async (req, res) => {
       }
     })
 
-    await client.query('COMMIT')
-
-    result = { issueId: newIssue.id, fromIssueId: issue.id, movedPosts: moving.length }
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return { issueId: newIssue.id, fromIssueId: issue.id, movedPosts: moving.length }
+  })
 
   return res.status(201).json({
     message: `Issue split. ${result.movedPosts} ${result.movedPosts === 1 ? 'post' : 'posts'} moved to a new issue.`,
@@ -675,39 +672,32 @@ router.patch('/:id/status', adminGuards, async (req, res) => {
   const data = parseBody(statusSchema, req.body, BODY_MESSAGES)
   const note = data.note || ''
 
-  const client = await pool.connect()
-  let result
-
-  try {
-    await beginIssueWork(client)
-
-    const found = await client.query('SELECT id, title, status FROM clusters WHERE id = $1 FOR UPDATE', [req.params.id])
+  const result = await inIssueWork(async (transaction) => {
+    const issue = await Cluster.findByPk(req.params.id, {
+      attributes: ['id', 'title', 'status', 'acknowledged_at'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
     // An issue with no published post left is hidden everywhere, so it cannot be changed either
     const visible =
-      found.rowCount > 0 &&
-      (
-        await client.query(
-          `SELECT 1 FROM posts WHERE cluster_id = $1 AND status = 'published' LIMIT 1`,
-          [req.params.id]
-        )
-      ).rowCount > 0
+      issue && (await Post.count({ where: { cluster_id: issue.id, status: 'published' }, transaction })) > 0
 
     if (!visible) {
       throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
     }
 
-    const issue = found.rows[0]
-    const allowed = TRANSITIONS[issue.status] || []
+    const previousStatus = issue.status
+    const allowed = TRANSITIONS[previousStatus] || []
 
     if (!allowed.includes(data.status)) {
       throw new AppError(
         409,
         'INVALID_TRANSITION',
-        `An issue that is ${STATUS_LABELS[issue.status].toLowerCase()} can only move to: ${allowed
+        `An issue that is ${STATUS_LABELS[previousStatus].toLowerCase()} can only move to: ${allowed
           .map((value) => STATUS_LABELS[value])
           .join(', ')}.`,
-        { currentStatus: issue.status, allowed }
+        { currentStatus: previousStatus, allowed }
       )
     }
 
@@ -721,50 +711,53 @@ router.patch('/:id/status', adminGuards, async (req, res) => {
       )
     }
 
-    await client.query('UPDATE clusters SET status = $2, updated_at = NOW() WHERE id = $1', [issue.id, data.status])
+    const changedAt = new Date()
+    const values = { status: data.status, updated_at: changedAt }
 
-    const history = await client.query(
-      `INSERT INTO cluster_status_history (cluster_id, old_status, new_status, note, changed_by)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, old_status, new_status, note, changed_at`,
-      [issue.id, issue.status, data.status, note || null, req.user.id]
+    // The accountability times are kept on the issue: the FIRST acknowledgement and the LATEST resolution
+    if (data.status === 'acknowledged' && !issue.acknowledged_at) values.acknowledged_at = changedAt
+    if (data.status === 'resolved') values.resolved_at = changedAt
+
+    await issue.update(values, { transaction })
+
+    const entry = await ClusterStatusHistory.create(
+      {
+        cluster_id: issue.id,
+        old_status: previousStatus,
+        new_status: data.status,
+        note: note || null,
+        changed_by: req.user.id,
+        changed_at: changedAt
+      },
+      { transaction }
     )
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'change_issue_status',
       entityType: 'issue',
       entityId: issue.id,
-      details: { title: issue.title, from: issue.status, to: data.status, note }
+      details: { title: issue.title, from: previousStatus, to: data.status, note }
     })
 
-    // H28 adds the notifications for the people who said me too on this issue, right here, inside the same
-    // transaction:  await notifyIssueFollowers(client, issue.id, ...)
+    // Notifications are not written here. Each person's notifications are created when they ask for them
+    // (utils/notify.js), so no author hash is ever matched to an activity hash.
 
-    await client.query('COMMIT')
-
-    const row = history.rows[0]
-
-    result = {
+    return {
       issueId: issue.id,
-      previousStatus: issue.status,
+      previousStatus,
       status: data.status,
       nextStatuses: TRANSITIONS[data.status] || [],
       historyEntry: {
-        id: row.id,
-        oldStatus: row.old_status,
-        newStatus: row.new_status,
-        note: row.note,
-        changedAt: row.changed_at,
+        id: entry.id,
+        oldStatus: entry.old_status,
+        newStatus: entry.new_status,
+        note: entry.note,
+        changedAt: entry.changed_at,
         byStaff: true
       }
     }
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+  })
 
   return res.json({ message: `Status changed to ${STATUS_LABELS[result.status].toLowerCase()}.`, ...result })
 })
@@ -784,39 +777,28 @@ router.post('/:id/responses', adminGuards, async (req, res) => {
     throw new AppError(400, 'VALIDATION_ERROR', BODY_MESSAGES.body, { field: 'body' })
   }
 
-  const client = await pool.connect()
-  let response
-
-  try {
-    await client.query('BEGIN')
-
-    const found = await client.query('SELECT id, title FROM clusters WHERE id = $1 FOR UPDATE', [req.params.id])
+  const response = await sequelize.transaction(async (transaction) => {
+    const issue = await Cluster.findByPk(req.params.id, {
+      attributes: ['id', 'title'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
     const visible =
-      found.rowCount > 0 &&
-      (
-        await client.query(
-          `SELECT 1 FROM posts WHERE cluster_id = $1 AND status = 'published' LIMIT 1`,
-          [req.params.id]
-        )
-      ).rowCount > 0
+      issue && (await Post.count({ where: { cluster_id: issue.id, status: 'published' }, transaction })) > 0
 
     if (!visible) {
       throw new AppError(404, 'NOT_FOUND', 'Issue not found.')
     }
 
-    const issue = found.rows[0]
-
-    const inserted = await client.query(
-      `INSERT INTO official_responses (cluster_id, admin_id, body)
-       VALUES ($1, $2, $3)
-       RETURNING id, body, created_at`,
-      [issue.id, req.user.id, data.body]
+    const created = await OfficialResponse.create(
+      { cluster_id: issue.id, admin_id: req.user.id, body: data.body },
+      { transaction }
     )
 
-    await client.query('UPDATE clusters SET updated_at = NOW() WHERE id = $1', [issue.id])
+    await issue.update({ updated_at: new Date() }, { transaction })
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'post_response',
       entityType: 'issue',
@@ -824,19 +806,8 @@ router.post('/:id/responses', adminGuards, async (req, res) => {
       details: { title: issue.title, excerpt: data.body.slice(0, 120) }
     })
 
-    // No notification is written here. Each person's notifications are created when they ask for them
-    // (utils/notify.js), so no author hash is ever matched to an activity hash.
-
-    await client.query('COMMIT')
-
-    const row = inserted.rows[0]
-    response = { id: row.id, body: row.body, createdAt: row.created_at }
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return { id: created.id, body: created.body, createdAt: created.created_at }
+  })
 
   return res.status(201).json({ message: 'Official response posted.', response })
 })

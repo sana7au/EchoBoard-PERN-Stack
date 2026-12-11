@@ -1,5 +1,6 @@
 import cron from 'node-cron'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import { Post } from '../db/models.js'
 import { clusterPostSafe } from '../utils/clusterPost.js'
 
 // Retries the posts the clustering step never looked at (plan F4: "a job retries unclustered posts every 10 minutes").
@@ -11,22 +12,23 @@ const BATCH_SIZE = 100
 const WINDOW_DAYS = 30
 
 export async function retryUnchecked() {
-  const waiting = await pool.query(
-    `SELECT id
-     FROM posts
-     WHERE status = 'published'
-       AND cluster_id IS NULL
-       AND cluster_checked_at IS NULL
-       AND created_at > NOW() - ($1::int * INTERVAL '1 day')
-     ORDER BY created_at ASC
-     LIMIT $2`,
-    [WINDOW_DAYS, BATCH_SIZE]
-  )
+  const waiting = await Post.findAll({
+    attributes: ['id'],
+    where: {
+      status: 'published',
+      cluster_id: null,
+      cluster_checked_at: null,
+      created_at: { [Op.gt]: new Date(Date.now() - WINDOW_DAYS * 24 * 60 * 60 * 1000) }
+    },
+    order: [['created_at', 'ASC']],
+    limit: BATCH_SIZE,
+    raw: true
+  })
 
   const counts = { checked: 0, joined: 0, created: 0, failed: 0 }
 
   // One after the other: the clustering step holds a lock anyway
-  for (const row of waiting.rows) {
+  for (const row of waiting) {
     const result = await clusterPostSafe(row.id)
 
     counts.checked += 1

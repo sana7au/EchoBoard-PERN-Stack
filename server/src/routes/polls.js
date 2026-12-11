@@ -1,11 +1,13 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import { Building, Department, Poll, PollOption, PollVote, PollVoteOption } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 import { attachViewer, checkNotBanned, requireAuth, requireStaff, requireStudent } from '../middleware/auth.js'
 import { voterHash } from '../utils/hmac.js'
 import { cleanText } from '../utils/mask.js'
-import { EFFECTIVE_STATUS, loadResults } from '../utils/pollResults.js'
+import { describePolls, effectiveStatus, loadResults, statusWhere } from '../utils/pollResults.js'
 import { publishPollUpdate } from '../realtime/pollSocket.js'
 
 const router = Router()
@@ -129,23 +131,9 @@ function assertPollId(id) {
 // The status is worked out from the dates every time, so it is right even in the minute before the
 // cron job runs. Staff ids (created_by) are never sent to the client.
 // ---------------------------------------------------------------
-const POLL_SELECT = `
-  SELECT p.id, p.question, p.poll_type, p.target_type, p.target_id, p.show_live, p.opens_at, p.closes_at,
-         ${EFFECTIVE_STATUS} AS effective_status,
-         CASE p.target_type
-           WHEN 'department' THEN COALESCE(d.name, 'Removed department')
-           WHEN 'facility' THEN COALESCE(b.name, 'Removed building')
-           WHEN 'course' THEN p.target_id
-           ELSE 'Whole campus'
-         END AS target_label,
-         (SELECT COUNT(*)::int FROM poll_options o WHERE o.poll_id = p.id) AS option_count,
-         v.vote_count
-  FROM polls p
-  LEFT JOIN departments d ON p.target_type = 'department' AND d.id::text = p.target_id
-  LEFT JOIN buildings b ON p.target_type = 'facility' AND b.id::text = p.target_id
-  LEFT JOIN LATERAL (
-    SELECT COUNT(*)::int AS vote_count FROM poll_votes pv WHERE pv.poll_id = p.id
-  ) v ON TRUE`
+const POLL_COLUMNS = [
+  'id', 'question', 'poll_type', 'target_type', 'target_id', 'show_live', 'status', 'opens_at', 'closes_at'
+]
 
 function formatPoll(row, options, hasVoted = false) {
   const closed = row.effective_status === 'closed'
@@ -175,51 +163,56 @@ function formatPoll(row, options, hasVoted = false) {
 
 // Which of these polls has the signed-in person voted in? The per-poll voter hash is worked out here,
 // so the database is only asked about hashes, never about a user.
-async function findVotedPolls(db, pollIds, viewer) {
+async function findVotedPolls(pollIds, viewer) {
   if (!viewer || pollIds.length === 0) {
     return new Set()
   }
 
-  const hashes = pollIds.map((pollId) => voterHash(pollId, viewer.userId))
+  const found = await PollVote.findAll({
+    attributes: ['poll_id'],
+    where: { [Op.or]: pollIds.map((pollId) => ({ poll_id: pollId, voter_hash: voterHash(pollId, viewer.userId) })) },
+    raw: true
+  })
 
-  const result = await db.query(
-    `SELECT pv.poll_id
-     FROM poll_votes pv
-     WHERE (pv.poll_id, pv.voter_hash) IN (
-       SELECT t.poll_id, t.voter_hash FROM unnest($1::uuid[], $2::text[]) AS t(poll_id, voter_hash)
-     )`,
-    [pollIds, hashes]
-  )
-
-  return new Set(result.rows.map((row) => row.poll_id))
+  return new Set(found.map((row) => row.poll_id))
 }
 
-async function loadPoll(db, pollId, viewer = null) {
-  const result = await db.query(`${POLL_SELECT} WHERE p.id = $1`, [pollId])
+async function loadPoll(pollId, viewer = null) {
+  const found = await Poll.findByPk(pollId, { attributes: POLL_COLUMNS, raw: true })
 
-  if (result.rowCount === 0) {
+  if (!found) {
     throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
   }
 
-  const options = await db.query(
-    `SELECT id, option_text, position FROM poll_options WHERE poll_id = $1 ORDER BY position ASC`,
-    [pollId]
-  )
+  const [described] = await describePolls([found])
 
-  const voted = await findVotedPolls(db, [pollId], viewer)
-  const poll = formatPoll(result.rows[0], options.rows, voted.has(pollId))
+  const options = await PollOption.findAll({
+    attributes: ['id', 'option_text', 'position'],
+    where: { poll_id: pollId },
+    order: [['position', 'ASC']],
+    raw: true
+  })
+
+  const voted = await findVotedPolls([pollId], viewer)
+  const poll = formatPoll(described, options, voted.has(pollId))
 
   // The person's own choice, so the vote panel can show what they picked. Nobody else can see it.
   if (poll.hasVoted) {
-    const mine = await db.query(
-      `SELECT vo.option_id
-       FROM poll_votes pv
-       JOIN poll_vote_options vo ON vo.vote_id = pv.id
-       WHERE pv.poll_id = $1 AND pv.voter_hash = $2`,
-      [pollId, voterHash(pollId, viewer.userId)]
-    )
+    const mine = await PollVoteOption.findAll({
+      attributes: ['option_id'],
+      include: [
+        {
+          model: PollVote,
+          as: 'vote',
+          attributes: [],
+          required: true,
+          where: { poll_id: pollId, voter_hash: voterHash(pollId, viewer.userId) }
+        }
+      ],
+      raw: true
+    })
 
-    poll.myOptionIds = mine.rows.map((row) => row.option_id)
+    poll.myOptionIds = mine.map((row) => row.option_id)
   }
 
   return poll
@@ -230,35 +223,37 @@ async function loadPoll(db, pollId, viewer = null) {
 // open: closing soonest first. upcoming: starting soonest first. closed: closed most recently first.
 // ---------------------------------------------------------------
 const ORDER_BY = {
-  open: 'closes_at ASC, id ASC',
-  upcoming: 'opens_at ASC, id ASC',
-  closed: 'closes_at DESC, id DESC'
+  open: [['closes_at', 'ASC'], ['id', 'ASC']],
+  upcoming: [['opens_at', 'ASC'], ['id', 'ASC']],
+  closed: [['closes_at', 'DESC'], ['id', 'DESC']]
 }
 
 router.get('/', attachViewer, async (req, res) => {
   const query = validate(listSchema, { ...req.query })
+  const where = statusWhere(query.status)
 
-  const result = await pool.query(
-    `WITH poll_view AS (${POLL_SELECT})
-     SELECT *, COUNT(*) OVER()::int AS total
-     FROM poll_view
-     WHERE effective_status = $1
-     ORDER BY ${ORDER_BY[query.status]}
-     LIMIT $2 OFFSET $3`,
-    [query.status, query.limit, query.offset]
-  )
+  const [total, found] = await Promise.all([
+    Poll.count({ where }),
+    Poll.findAll({
+      attributes: POLL_COLUMNS,
+      where,
+      order: ORDER_BY[query.status],
+      limit: query.limit,
+      offset: query.offset,
+      raw: true
+    })
+  ])
 
-  const total = result.rows.length > 0 ? result.rows[0].total : 0
+  const rows = await describePolls(found)
   const voted = await findVotedPolls(
-    pool,
-    result.rows.map((row) => row.id),
+    rows.map((row) => row.id),
     req.viewer
   )
 
   return res.json({
-    polls: result.rows.map((row) => formatPoll(row, undefined, voted.has(row.id))),
+    polls: rows.map((row) => formatPoll(row, undefined, voted.has(row.id))),
     total,
-    hasMore: query.offset + result.rows.length < total,
+    hasMore: query.offset + rows.length < total,
     serverTime: new Date().toISOString()
   })
 })
@@ -270,11 +265,11 @@ router.get('/', attachViewer, async (req, res) => {
 // ---------------------------------------------------------------
 router.get('/targets', staffOnly, async (req, res) => {
   const [departments, buildings] = await Promise.all([
-    pool.query('SELECT id, code, name FROM departments ORDER BY name ASC'),
-    pool.query('SELECT id, code, name FROM buildings ORDER BY name ASC')
+    Department.findAll({ attributes: ['id', 'code', 'name'], order: [['name', 'ASC']], raw: true }),
+    Building.findAll({ attributes: ['id', 'code', 'name'], order: [['name', 'ASC']], raw: true })
   ])
 
-  return res.json({ departments: departments.rows, buildings: buildings.rows })
+  return res.json({ departments, buildings })
 })
 
 // ---------------------------------------------------------------
@@ -283,7 +278,7 @@ router.get('/targets', staffOnly, async (req, res) => {
 router.get('/:id', attachViewer, async (req, res) => {
   assertPollId(req.params.id)
 
-  const poll = await loadPoll(pool, req.params.id, req.viewer)
+  const poll = await loadPoll(req.params.id, req.viewer)
 
   return res.json({ poll, serverTime: new Date().toISOString() })
 })
@@ -295,7 +290,7 @@ router.get('/:id', attachViewer, async (req, res) => {
 // ---------------------------------------------------------------
 
 // The target must really exist. A course is just a code, a campus poll has no id.
-async function resolveTargetId(db, targetType, rawId) {
+async function resolveTargetId(targetType, rawId, transaction) {
   if (targetType === 'campus') {
     return null
   }
@@ -318,15 +313,15 @@ async function resolveTargetId(db, targetType, rawId) {
     throw fail('targetId')
   }
 
-  // The table name comes from a fixed list, never from the request
-  const table = targetType === 'department' ? 'departments' : 'buildings'
-  const found = await db.query(`SELECT id FROM ${table} WHERE id = $1`, [rawId])
+  // The model comes from a fixed choice, never from the request
+  const Model = targetType === 'department' ? Department : Building
+  const found = await Model.findByPk(rawId, { attributes: ['id'], raw: true, transaction })
 
-  if (found.rowCount === 0) {
+  if (!found) {
     throw fail('targetId', `That ${targetType} does not exist.`)
   }
 
-  return found.rows[0].id
+  return found.id
 }
 
 router.post('/', staffOnly, async (req, res) => {
@@ -357,7 +352,7 @@ router.post('/', staffOnly, async (req, res) => {
     throw fail('opensAt', 'The start time cannot be in the past.')
   }
 
-  // Starting now (no start time, or one that is only just in the past) is stored as the database's own "now"
+  // Starting now (no start time, or one that is only just in the past) is stored as "now"
   const startsLater = requestedOpensMs !== null && requestedOpensMs > now
   const effectiveOpensMs = startsLater ? requestedOpensMs : now
 
@@ -369,52 +364,35 @@ router.post('/', staffOnly, async (req, res) => {
     throw fail('closesAt', 'A poll can stay open for one year at most.')
   }
 
-  const client = await pool.connect()
-  let pollId
+  // The poll and its options are saved together, or not at all
+  const pollId = await sequelize.transaction(async (transaction) => {
+    const targetId = await resolveTargetId(data.targetType, data.targetId, transaction)
 
-  try {
-    await client.query('BEGIN')
-
-    const targetId = await resolveTargetId(client, data.targetType, data.targetId)
-
-    const inserted = await client.query(
-      `INSERT INTO polls
-         (question, poll_type, target_type, target_id, show_live, status, opens_at, closes_at, created_by)
-       VALUES
-         ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, NOW()), $8::timestamptz, $9)
-       RETURNING id`,
-      [
-        data.question,
-        data.pollType,
-        data.targetType,
-        targetId,
-        data.showLive,
-        startsLater ? 'upcoming' : 'open',
-        startsLater ? new Date(requestedOpensMs) : null,
-        new Date(closesMs),
-        req.user.id
-      ]
+    const created = await Poll.create(
+      {
+        question: data.question,
+        poll_type: data.pollType,
+        target_type: data.targetType,
+        target_id: targetId,
+        show_live: data.showLive,
+        status: startsLater ? 'upcoming' : 'open',
+        opens_at: new Date(effectiveOpensMs),
+        closes_at: new Date(closesMs),
+        created_by: req.user.id
+      },
+      { transaction }
     )
-
-    pollId = inserted.rows[0].id
 
     // The options keep the order they were sent in (position 0, 1, 2 ...)
-    await client.query(
-      `INSERT INTO poll_options (poll_id, option_text, position)
-       SELECT $1, t.text, (t.pos - 1)::smallint
-       FROM unnest($2::text[]) WITH ORDINALITY AS t(text, pos)`,
-      [pollId, data.options]
+    await PollOption.bulkCreate(
+      data.options.map((text, position) => ({ poll_id: created.id, option_text: text, position })),
+      { transaction }
     )
 
-    await client.query('COMMIT')
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return created.id
+  })
 
-  const poll = await loadPoll(pool, pollId)
+  const poll = await loadPoll(pollId)
 
   return res.status(201).json({ message: 'Poll created.', poll })
 })
@@ -425,7 +403,7 @@ router.post('/', staffOnly, async (req, res) => {
 router.get('/:id/results', async (req, res) => {
   assertPollId(req.params.id)
 
-  const results = await loadResults(pool, req.params.id)
+  const results = await loadResults(req.params.id)
 
   return res.json({ results })
 })
@@ -437,7 +415,7 @@ router.get('/:id/results', async (req, res) => {
 // One vote per person per poll, and nobody can link a vote to a person:
 //   - voter_hash is an HMAC of the poll id and the user id, so it is different in every poll
 //   - the vote and its chosen options are written in ONE transaction (both are saved or neither is)
-//   - the unique constraint (poll_id, voter_hash) blocks a second vote, even from two requests at the same
+//   - the unique index (poll_id, voter_hash) blocks a second vote, even from two requests at the same
 //     moment: the second one waits for the first, finds the vote already there and is told so
 // ---------------------------------------------------------------
 router.post('/:id/vote', voterGuards, async (req, res) => {
@@ -449,86 +427,81 @@ router.post('/:id/vote', voterGuards, async (req, res) => {
     throw fail('optionIds', 'Each option can only be chosen once.')
   }
 
-  const client = await pool.connect()
-  let pollId
+  const pollId = await sequelize.transaction(async (transaction) => {
+    const poll = await Poll.findByPk(req.params.id, {
+      attributes: ['id', 'poll_type', 'status', 'opens_at', 'closes_at'],
+      raw: true,
+      transaction
+    })
 
-  try {
-    await client.query('BEGIN')
-
-    const poll = await client.query(
-      `SELECT p.id, p.poll_type, ${EFFECTIVE_STATUS} AS effective_status
-       FROM polls p
-       WHERE p.id = $1`,
-      [req.params.id]
-    )
-
-    if (poll.rowCount === 0) {
+    if (!poll) {
       throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
     }
 
-    const row = poll.rows[0]
-    pollId = row.id
+    const status = effectiveStatus(poll)
 
-    if (row.effective_status === 'upcoming') {
+    if (status === 'upcoming') {
       throw new AppError(409, 'POLL_NOT_STARTED', 'This poll has not started yet.')
     }
 
-    if (row.effective_status === 'closed') {
+    if (status === 'closed') {
       throw new AppError(409, 'POLL_CLOSED', 'This poll is closed, so votes are no longer counted.')
     }
 
-    if (row.poll_type === 'single' && data.optionIds.length !== 1) {
+    if (poll.poll_type === 'single' && data.optionIds.length !== 1) {
       throw fail('optionIds', 'This poll allows one choice. Pick exactly one option.')
     }
 
     // Every chosen option must belong to THIS poll
-    const valid = await client.query(
-      `SELECT id FROM poll_options WHERE poll_id = $1 AND id = ANY($2::uuid[])`,
-      [pollId, data.optionIds]
-    )
+    const validCount = await PollOption.count({
+      where: { poll_id: poll.id, id: { [Op.in]: data.optionIds } },
+      transaction
+    })
 
-    if (valid.rowCount !== data.optionIds.length) {
+    if (validCount !== data.optionIds.length) {
       throw fail('optionIds', 'One of the chosen options does not belong to this poll.')
     }
 
-    // The vote itself. ON CONFLICT DO NOTHING means a second vote from the same person adds no row.
-    const inserted = await client.query(
-      `INSERT INTO poll_votes (poll_id, voter_hash, voter_department_id)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (poll_id, voter_hash) DO NOTHING
-       RETURNING id`,
-      [pollId, voterHash(pollId, req.user.id), req.user.department_id]
-    )
+    // The vote itself. The unique index (poll_id, voter_hash) refuses a second vote from the same person,
+    // even from two requests at the same moment: the second one waits for the first, then is told so.
+    let vote
 
-    if (inserted.rowCount === 0) {
-      throw new AppError(
-        409,
-        'ALREADY_VOTED',
-        'You have already voted in this poll. Each person can vote only once.',
-        { hasVoted: true }
+    try {
+      vote = await PollVote.create(
+        {
+          poll_id: poll.id,
+          voter_hash: voterHash(poll.id, req.user.id),
+          voter_department_id: req.user.department_id
+        },
+        { transaction }
       )
+    } catch (error) {
+      if (error.name === 'SequelizeUniqueConstraintError') {
+        throw new AppError(
+          409,
+          'ALREADY_VOTED',
+          'You have already voted in this poll. Each person can vote only once.',
+          { hasVoted: true }
+        )
+      }
+
+      throw error
     }
 
     // The chosen option(s), in the same transaction as the vote
-    await client.query(
-      `INSERT INTO poll_vote_options (vote_id, option_id)
-       SELECT $1, unnest($2::uuid[])`,
-      [inserted.rows[0].id, data.optionIds]
+    await PollVoteOption.bulkCreate(
+      data.optionIds.map((optionId) => ({ vote_id: vote.id, option_id: optionId })),
+      { transaction }
     )
 
-    await client.query('COMMIT')
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+    return poll.id
+  })
 
   // Tell everyone watching this poll (Socket.io). At most one update per second per poll, however many votes arrive.
   publishPollUpdate(pollId)
 
   // The answer already includes the results when they are visible, so the page can update at once.
-  const results = await loadResults(pool, pollId)
+  const results = await loadResults(pollId)
 
   return res.status(201).json({
     message: 'Your vote was counted.',

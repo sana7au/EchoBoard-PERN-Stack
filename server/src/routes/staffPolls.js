@@ -1,10 +1,12 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import sequelize from '../db/sequelize.js'
+import { Poll, PollVote } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 import { requireAuth, requireStaff } from '../middleware/auth.js'
 import { writeAudit } from '../utils/audit.js'
-import { EFFECTIVE_STATUS } from '../utils/pollResults.js'
+import { describePolls, statusWhere } from '../utils/pollResults.js'
 import { publishPollUpdate } from '../realtime/pollSocket.js'
 
 const router = Router()
@@ -53,20 +55,9 @@ function escapeLike(text) {
 
 // The same poll fields the public list sends. Staff also always see the voter count (never the option results),
 // so a poll that hides its results can still be managed. created_by is never sent.
-const POLL_VIEW = `
-  SELECT p.id, p.question, p.poll_type, p.target_type, p.show_live, p.opens_at, p.closes_at, p.created_at,
-         ${EFFECTIVE_STATUS} AS effective_status,
-         CASE p.target_type
-           WHEN 'department' THEN COALESCE(d.name, 'Removed department')
-           WHEN 'facility' THEN COALESCE(b.name, 'Removed building')
-           WHEN 'course' THEN p.target_id
-           ELSE 'Whole campus'
-         END AS target_label,
-         (SELECT COUNT(*)::int FROM poll_options o WHERE o.poll_id = p.id) AS option_count,
-         (SELECT COUNT(*)::int FROM poll_votes pv WHERE pv.poll_id = p.id) AS vote_count
-  FROM polls p
-  LEFT JOIN departments d ON p.target_type = 'department' AND d.id::text = p.target_id
-  LEFT JOIN buildings b ON p.target_type = 'facility' AND b.id::text = p.target_id`
+const POLL_COLUMNS = [
+  'id', 'question', 'poll_type', 'target_type', 'target_id', 'show_live', 'status', 'opens_at', 'closes_at', 'created_at'
+]
 
 function formatRow(row) {
   return {
@@ -91,46 +82,35 @@ function formatRow(row) {
 router.get('/', async (req, res) => {
   const query = validate(listSchema, { ...req.query })
 
-  const params = []
-  const where = []
+  const conditions = []
 
-  if (query.status !== 'all') {
-    params.push(query.status)
-    where.push(`effective_status = $${params.length}`)
-  }
+  if (query.status !== 'all') conditions.push(statusWhere(query.status))
+  if (query.q) conditions.push({ question: { [Op.iLike]: `%${escapeLike(query.q)}%` } })
 
-  if (query.q) {
-    params.push(`%${escapeLike(query.q)}%`)
-    where.push(`question ILIKE $${params.length}`)
-  }
+  const where = conditions.length > 0 ? { [Op.and]: conditions } : {}
 
-  params.push(query.limit, query.offset)
-
-  const [list, counts] = await Promise.all([
-    pool.query(
-      `WITH poll_view AS (${POLL_VIEW})
-       SELECT *, COUNT(*) OVER()::int AS total
-       FROM poll_view
-       ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
-       ORDER BY created_at DESC, id DESC
-       LIMIT $${params.length - 1} OFFSET $${params.length}`,
-      params
-    ),
-    pool.query(`SELECT ${EFFECTIVE_STATUS} AS status, COUNT(*)::int AS total FROM polls p GROUP BY 1`)
+  const [total, found, open, upcoming, closed] = await Promise.all([
+    Poll.count({ where }),
+    Poll.findAll({
+      attributes: POLL_COLUMNS,
+      where,
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: query.limit,
+      offset: query.offset,
+      raw: true
+    }),
+    Poll.count({ where: statusWhere('open') }),
+    Poll.count({ where: statusWhere('upcoming') }),
+    Poll.count({ where: statusWhere('closed') })
   ])
 
-  const total = list.rows.length > 0 ? list.rows[0].total : 0
-  const tabCounts = { open: 0, upcoming: 0, closed: 0 }
-
-  for (const row of counts.rows) {
-    tabCounts[row.status] = row.total
-  }
+  const rows = await describePolls(found)
 
   return res.json({
-    polls: list.rows.map(formatRow),
+    polls: rows.map(formatRow),
     total,
-    hasMore: query.offset + list.rows.length < total,
-    counts: { ...tabCounts, all: tabCounts.open + tabCounts.upcoming + tabCounts.closed },
+    hasMore: query.offset + rows.length < total,
+    counts: { open, upcoming, closed, all: open + upcoming + closed },
     serverTime: new Date().toISOString()
   })
 })
@@ -143,64 +123,52 @@ router.get('/', async (req, res) => {
 router.patch('/:id/close', async (req, res) => {
   assertPollId(req.params.id)
 
-  const client = await pool.connect()
+  const poll = await sequelize.transaction(async (transaction) => {
+    // The row is locked, so two staff members closing the same poll cannot both succeed
+    const found = await Poll.findByPk(req.params.id, {
+      attributes: ['id', 'question', 'status', 'opens_at', 'closes_at'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
-  try {
-    await client.query('BEGIN')
+    if (!found) {
+      throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
+    }
 
-    // closes_at moves to "now" so the dates agree with the status (the table needs closes_at after opens_at)
-    const updated = await client.query(
-      `UPDATE polls
-       SET status = 'closed',
-           closes_at = GREATEST(NOW(), opens_at + INTERVAL '1 millisecond')
-       WHERE id = $1 AND status <> 'closed' AND opens_at <= NOW() AND closes_at > NOW()
-       RETURNING id, question`,
-      [req.params.id]
-    )
+    const now = Date.now()
 
-    if (updated.rowCount === 0) {
-      const found = await client.query(
-        `SELECT opens_at > NOW() AS not_started FROM polls WHERE id = $1`,
-        [req.params.id]
+    if (new Date(found.opens_at).getTime() > now) {
+      throw new AppError(
+        409,
+        'POLL_NOT_STARTED',
+        'This poll has not started yet. Delete it if you do not want it to open.'
       )
+    }
 
-      if (found.rowCount === 0) {
-        throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
-      }
-
-      if (found.rows[0].not_started) {
-        throw new AppError(
-          409,
-          'POLL_NOT_STARTED',
-          'This poll has not started yet. Delete it if you do not want it to open.'
-        )
-      }
-
+    if (found.status === 'closed' || new Date(found.closes_at).getTime() <= now) {
       throw new AppError(409, 'POLL_ALREADY_CLOSED', 'This poll is already closed.')
     }
 
-    const poll = updated.rows[0]
+    // closes_at moves to "now" so the dates agree with the status (closing must stay after opening)
+    const closesAt = new Date(Math.max(now, new Date(found.opens_at).getTime() + 1))
 
-    await writeAudit(client, {
+    await found.update({ status: 'closed', closes_at: closesAt }, { transaction })
+
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'close_poll',
       entityType: 'poll',
-      entityId: poll.id,
-      details: { title: poll.question }
+      entityId: found.id,
+      details: { title: found.question }
     })
 
-    await client.query('COMMIT')
+    return { id: found.id }
+  })
 
-    // Everyone watching the poll gets the final numbers
-    publishPollUpdate(poll.id)
+  // Everyone watching the poll gets the final numbers
+  publishPollUpdate(poll.id)
 
-    return res.json({ message: 'Poll closed. The final results are now public.', poll: { id: poll.id, status: 'closed' } })
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+  return res.json({ message: 'Poll closed. The final results are now public.', poll: { id: poll.id, status: 'closed' } })
 })
 
 // ---------------------------------------------------------------
@@ -211,50 +179,37 @@ router.patch('/:id/close', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   assertPollId(req.params.id)
 
-  const client = await pool.connect()
+  await sequelize.transaction(async (transaction) => {
+    // Locked: a vote cannot sneak in between the check and the delete
+    const poll = await Poll.findByPk(req.params.id, {
+      attributes: ['id', 'question'],
+      lock: transaction.LOCK.UPDATE,
+      transaction
+    })
 
-  try {
-    await client.query('BEGIN')
-
-    // FOR UPDATE: a vote cannot sneak in between the check and the delete
-    const found = await client.query(
-      `SELECT p.id, p.question,
-              (SELECT COUNT(*)::int FROM poll_votes pv WHERE pv.poll_id = p.id) AS vote_count
-       FROM polls p
-       WHERE p.id = $1
-       FOR UPDATE OF p`,
-      [req.params.id]
-    )
-
-    if (found.rowCount === 0) {
+    if (!poll) {
       throw new AppError(404, 'NOT_FOUND', 'Poll not found.')
     }
 
-    const poll = found.rows[0]
+    const voteCount = await PollVote.count({ where: { poll_id: poll.id }, transaction })
 
-    if (poll.vote_count > 0 && req.user.role !== 'admin') {
+    if (voteCount > 0 && req.user.role !== 'admin') {
       throw new AppError(403, 'FORBIDDEN', 'Only admins can delete a poll that already has votes.')
     }
 
-    await client.query('DELETE FROM polls WHERE id = $1', [poll.id])
+    // Options and votes go with the poll (ON DELETE CASCADE)
+    await Poll.destroy({ where: { id: poll.id }, transaction })
 
-    await writeAudit(client, {
+    await writeAudit(transaction, {
       actorId: req.user.id,
       action: 'delete_poll',
       entityType: 'poll',
       entityId: poll.id,
-      details: { title: poll.question, voters: poll.vote_count }
+      details: { title: poll.question, voters: voteCount }
     })
+  })
 
-    await client.query('COMMIT')
-
-    return res.json({ message: 'Poll deleted.' })
-  } catch (error) {
-    await client.query('ROLLBACK')
-    throw error
-  } finally {
-    client.release()
-  }
+  return res.json({ message: 'Poll deleted.' })
 })
 
 export default router

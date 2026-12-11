@@ -297,12 +297,15 @@ export const Poll = sequelize.define(
     indexes: [{ fields: ['status', 'closes_at'] }, { fields: ['closes_at'] }],
     validate: {
       // A campus poll has no target id, every other poll needs one
+           // (Partial updates, such as changing only the status, skip these checks.)
       targetMatchesType() {
+        if (this.target_type === undefined) return
         const campus = this.target_type === 'campus'
         if (campus && this.target_id) throw new Error('A campus poll has no target id.')
         if (!campus && !this.target_id) throw new Error('This poll needs a target id.')
       },
       closesAfterOpens() {
+        if (!this.closes_at || !this.opens_at) return
         if (new Date(this.closes_at) <= new Date(this.opens_at)) throw new Error('closes_at must be after opens_at.')
       }
     }
