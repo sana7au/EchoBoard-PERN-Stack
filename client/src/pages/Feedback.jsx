@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { Building2, CircleAlert, Eraser, LoaderCircle, Pencil, RotateCcw, Search, SearchX, X } from 'lucide-react'
+import { Building2, CircleAlert, Eraser, Lock, LoaderCircle, Pencil, RotateCcw, Search, SearchX, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
 import { api } from '../lib/api.js'
+import { gateStatus } from '../lib/gates.js'
 import { CATEGORIES, SENTIMENTS, SORT_OPTIONS } from '../lib/feed.js'
 import { useFeed } from '../lib/useFeed.js'
 import { useBuildings } from '../lib/useBuildings.js'
@@ -181,6 +182,8 @@ export default function Feedback() {
     setParams({ q: '', category: '', sentiment: '', building: '' })
   }
 
+  const postLocked = gateStatus(user, 'post_feedback') !== 'ok'
+
   // After a gate login the pending action replays, so the person lands on the post form
   const handlePost = () => requireAction('post_feedback', () => navigate('/feedback/new'))
 
@@ -199,8 +202,11 @@ export default function Feedback() {
             <h1 className="font-heading text-3xl font-bold text-ink-teal sm:text-4xl">
               {isTopPage ? 'Most supported feedback' : 'Campus feedback'}
             </h1>
+            <p className="mt-2 max-w-xl text-text-muted">
+              Anonymous feedback from verified students. Everyone can browse. Students can add their own voice.
+            </p>
           </div>
-        {user && user.role === 'student' && (
+
           <button
             type="button"
             onClick={handlePost}
@@ -208,8 +214,13 @@ export default function Feedback() {
           >
             <Pencil size={16} aria-hidden="true" />
             Post feedback
+            {postLocked && (
+              <>
+                <Lock size={14} aria-hidden="true" />
+                <span className="sr-only">(locked)</span>
+              </>
+            )}
           </button>
-        )}
         </header>
 
         {/* Search and sort */}

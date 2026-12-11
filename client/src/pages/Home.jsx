@@ -10,6 +10,7 @@ import {
   MapPin,
   Megaphone,
   MessageSquareText,
+  Lock,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -18,7 +19,7 @@ import {
   Vote
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { ROLE_LABELS } from '../lib/gates.js'
+import { ROLE_LABELS, gateStatus } from '../lib/gates.js'
 import { CATEGORY_BY_VALUE, SENTIMENTS, formatDateTime, timeAgo } from '../lib/feed.js'
 import { TREND_STYLES, formatDuration } from '../lib/issues.js'
 import { formatScore } from '../lib/heatmap.js'
@@ -26,6 +27,7 @@ import { useHomeOverview } from '../lib/useHome.js'
 import { usePolls } from '../lib/usePolls.js'
 import { useTicker } from '../lib/useTicker.js'
 import CountUp from '../components/CountUp.jsx'
+import GettingStarted from '../components/GettingStarted.jsx'
 import PollCard, { PollCardSkeleton } from '../components/PollCard.jsx'
 import SentimentChip from '../components/SentimentChip.jsx'
 import StatusBadge from '../components/StatusBadge.jsx'
@@ -139,7 +141,7 @@ function Welcome({ data }) {
   const { user, loading, requireAction, openGate } = useAuth()
 
   const staff = Boolean(user) && (user.role === 'moderator' || user.role === 'admin')
-  const student = Boolean(user) && user.role === 'student'
+  const locked = gateStatus(user, 'post_feedback') !== 'ok'
 
   const quickLinks = [
     { to: '/issues', icon: ListChecks, label: 'Issues' },
@@ -213,7 +215,7 @@ function Welcome({ data }) {
           </>
         )}
 
-        {!loading && student && (
+        {!loading && user && (
           <button
             type="button"
             onClick={() => requireAction('post_feedback', () => navigate('/feedback/new'))}
@@ -221,10 +223,16 @@ function Welcome({ data }) {
           >
             <Plus size={16} aria-hidden="true" />
             Post feedback
+            {locked && (
+              <>
+                <Lock size={14} aria-hidden="true" />
+                <span className="sr-only">(locked)</span>
+              </>
+            )}
           </button>
         )}
 
-        {!loading && user && quickLinks.map(({ to, icon: Icon, label }) => (
+        {quickLinks.map(({ to, icon: Icon, label }) => (
           <Link key={to} to={to} className={secondaryButton}>
             <Icon size={16} aria-hidden="true" />
             {label}
@@ -682,6 +690,8 @@ export default function Home() {
   return (
     <main className="lp-page-in mx-auto max-w-300 px-5 py-8 sm:py-10">
       <Welcome data={data} />
+
+      <GettingStarted />
 
       {failed && (
         <div className="mt-8 space-y-8">

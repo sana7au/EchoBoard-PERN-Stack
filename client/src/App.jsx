@@ -1,4 +1,4 @@
-import { Route, Routes, useLocation } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import Landing from './pages/Landing.jsx'
 import Home from './pages/Home.jsx'
 import Feedback from './pages/Feedback.jsx'
@@ -28,7 +28,6 @@ import MyActivity from './pages/MyActivity.jsx'
 import Account from './pages/Account.jsx'
 import NotFound from './pages/NotFound.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
-import RequireRole from './components/RequireRole.jsx'
 import { HowItWorks, Privacy, Faq } from './pages/About.jsx'
 // Paths that already have a real page. Everything else in the menus is still a placeholder.
 const REAL_PAGES = new Set([
@@ -82,14 +81,12 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Landing />} />
 
-        <Route path="/home" element={<Home />} />
-        <Route path="/about" element={<HowItWorks />} />
-        <Route path="/about/privacy" element={<Privacy />} />
-        <Route path="/about/faq" element={<Faq />} />
-
-        <Route element={<RequireRole />}>
+        <Route element={<AppLayout />}>
+          <Route path="/home" element={<Home />} />
           <Route path="/feedback" element={<Feedback />} />
           <Route path="/feedback/top" element={<Feedback />} />
+          <Route path="/feedback/new" element={<PostFeedback />} />
+          <Route path="/feedback/mine" element={<MyPosts />} />
           <Route path="/polls" element={<Polls />} />
           <Route path="/polls/upcoming" element={<Polls />} />
           <Route path="/polls/completed" element={<Polls />} />
@@ -98,21 +95,20 @@ export default function App() {
           <Route path="/map" element={<CampusMap />} />
           <Route path="/map/buildings" element={<BuildingList />} />
           <Route path="/map/near-me" element={<NearMe />} />
+          <Route path="/notifications" element={<Notifications />} />
+          <Route path="/me/activity" element={<MyActivity />} />
           <Route path="/account" element={<Account />} />
           <Route path="/issues" element={<Issues />} />
           <Route path="/issues/in-progress" element={<Issues />} />
           <Route path="/issues/fixes" element={<Issues />} />
           <Route path="/issues/top" element={<Issues />} />
-          <Route path="/issues/:id" element={<IssueDetail />} />
+          <Route path="/issues/:id" element={<IssueDetail />} /> 
+          <Route path="/about" element={<HowItWorks />} />
+          <Route path="/about/privacy" element={<Privacy />} />
+          <Route path="/about/faq" element={<Faq />} />
           {PUBLIC_PLACEHOLDERS.map(placeholderRoute)}
 
-          <Route element={<RequireRole roles={['student']} />}>
-            <Route path="/feedback/new" element={<PostFeedback />} />
-            <Route path="/feedback/mine" element={<MyPosts />} />
-            <Route path="/notifications" element={<Notifications />} />
-            <Route path="/me/activity" element={<MyActivity />} />
-          </Route>
-
+          {/* Staff Console: one layout checks the role for every page inside it */}
           <Route element={<StaffLayout />}>
             <Route path="/staff/moderation" element={<Moderation />} />
             <Route path="/staff/analytics" element={<Analytics />} />
@@ -122,10 +118,10 @@ export default function App() {
             <Route path="/staff/polls" element={<ManagePolls />} />
             {STAFF_PLACEHOLDERS.map(placeholderRoute)}
           </Route>
-        </Route>
 
           {/* Any other address: the 404 page, inside the normal layout */}
           <Route path="*" element={<NotFound />} />
+        </Route>
       </Routes>
 
       <AuthGateModal />

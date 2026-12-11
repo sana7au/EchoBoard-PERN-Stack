@@ -133,7 +133,7 @@ export default function MobileDrawer({ menus, onClose }) {
                   Verify a university email
                 </button>
               )}
-              {user.role === 'student' && (
+              {user.role !== 'guest' && (
                 <Link
                   to="/notifications"
                   onClick={onClose}

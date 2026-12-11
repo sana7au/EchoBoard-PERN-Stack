@@ -70,17 +70,16 @@ const EMAIL_EXAMPLES = [
 
 const ACCESS = {
   yes: { label: 'Yes', icon: CircleCheck, color: '#00694d' },
-  locked: { label: 'Sign in', icon: Lock, color: '#7a5200' },
+  locked: { label: 'Locked', icon: Lock, color: '#7a5200' },
   no: { label: 'No', icon: Minus, color: '#5f594b' }
 }
 
 // Visitor and guest share one column: they can browse, every action is locked or not offered
 const ACCESS_ROWS = [
-  ['Landing, Home and About pages', 'yes', 'yes', 'yes', 'yes'],
-  ['Browse feedback, polls, the map and issues', 'locked', 'yes', 'yes', 'yes'],
-  ['Post feedback; edit or delete own post within 10 minutes', 'no', 'yes', 'no', 'no'],
-  ['Me too and report', 'no', 'yes', 'no', 'no'],
-  ['Vote in polls', 'no', 'yes', 'no', 'no'],
+  ['Browse feedback, polls, the map and issues', 'yes', 'yes', 'yes', 'yes'],
+  ['Post feedback; edit or delete own post within 10 minutes', 'locked', 'yes', 'yes', 'yes'],
+  ['Me too and report', 'locked', 'yes', 'yes', 'yes'],
+  ['Vote in polls', 'locked', 'yes', 'yes', 'yes'],
   ['Create polls', 'no', 'no', 'yes', 'yes'],
   ['Moderation queue and pseudonym bans', 'no', 'no', 'yes', 'yes'],
   ['Merge or split issues', 'no', 'no', 'yes', 'yes'],
@@ -132,7 +131,8 @@ export function HowItWorks() {
       <Section
         id="how-accounts"
         title="Accounts and verification"
-        intro="Only the Home and About pages are open without signing in. Posting, me too, reporting and voting are for verified students only.">
+        intro="Anyone can browse. Posting, me too, reporting and voting require a verified university email. A 6 digit code sent to the email address verifies the account. The code expires after 10 minutes, allows 5 attempts and can be requested again after 60 seconds."
+      >
         <div className="lp-card overflow-x-auto">
           <table className="w-full min-w-xl border-collapse">
             <caption className="sr-only">Account type by email address</caption>

@@ -25,8 +25,6 @@ import {
   Wrench
 } from 'lucide-react'
 
-import { gateStatus } from './gates.js'
-
 // base: used to mark the current page with the teal underline
 // gate:  key from lib/gates.js (leave out for open items)
 export const MENUS = [
@@ -101,14 +99,8 @@ export const STAFF_MENU = {
 }
 
 export function getMenus(user) {
-  if (!user) return MENUS.filter((menu) => menu.id === 'about')
-
-  const isStaff = user.role === 'moderator' || user.role === 'admin'
-  const menus = isStaff ? [...MENUS, STAFF_MENU] : MENUS
-
-  return menus
-    .map((menu) => ({ ...menu, items: menu.items.filter((item) => !item.gate || gateStatus(user, item.gate) === 'ok') }))
-    .filter((menu) => menu.items.length > 0)
+  const isStaff = Boolean(user) && (user.role === 'moderator' || user.role === 'admin')
+  return isStaff ? [...MENUS, STAFF_MENU] : MENUS
 }
 
 // Pages from the avatar menu (not part of the hover menus)

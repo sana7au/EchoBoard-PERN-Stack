@@ -1,16 +1,17 @@
 # EchoBoard
-Anonymous campus feedback platform (React + Express + PostgreSQL).
 
-## Requirements
-Node.js 20+, PostgreSQL 14+ (pgAdmin), npm.
+Your campus. Your voice. Real change.
 
-## Setup
-1. Create a database named echoboard_db in pgAdmin.
-2. Copy server/.env.example to server/.env and fill DB_*, JWT_SECRET, HMAC_SECRET (two different 32+ character strings).
-3. In the project root run: npm install, then npm install --prefix server, then npm install --prefix client
-4. npm run db:reset (creates tables, departments, buildings, demo accounts)
-5. Run scripts/seed_demo.sql in pgAdmin Query Tool (300 demo posts, issues, polls)
-6. npm run dev  (client http://localhost:5173, server http://localhost:5000)
+Anonymous campus feedback platform (PERN: PostgreSQL, Express, React, Node.js).
 
-## Demo accounts (password Demo@1234)
-student@students.au.edu.pk, moderator@au.edu.pk, admin@au.edu.pk
+Project layout:
+
+- `client/` React frontend built with Vite and Tailwind CSS.
+- `server/` Express backend with PostgreSQL.
+- `package.json` Root scripts: `dev`, `db:reset`, `seed`.
+
+## Commands
+
+- `npm run dev` starts client (5173) and server (5000) together.
+- `npm run db:reset` drops and rebuilds the database, then seeds it.
+- `npm run seed` re-runs only the seed data.

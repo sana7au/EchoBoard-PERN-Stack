@@ -104,7 +104,7 @@ export function requireRole(...allowedRoles) {
   }
 }
 
-export const requireStudent = requireRole('student')
+export const requireStudent = requireRole('student', 'moderator', 'admin')
 export const requireStaff = requireRole('moderator', 'admin')
 export const requireAdmin = requireRole('admin')
 
