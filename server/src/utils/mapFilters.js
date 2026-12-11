@@ -1,3 +1,5 @@
+import { Op } from 'sequelize'
+import { Cluster } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 
 // The filters of the campus map (FR36), shared by GET /api/map/pins and GET /api/buildings/:id/summary.
@@ -70,30 +72,40 @@ export function hasMapFilters(filters) {
   return Boolean(filters.category || filters.sentiment || filters.status || filters.from || filters.to)
 }
 
-// The SQL conditions for posts that use the alias p, each one starting with AND.
-// firstParam is the number of the first $ placeholder this clause may use.
-// Returns { clause, params }: add params to the query values, right after the ones before firstParam.
+// A calendar date such as 2026-11-21 as the start of that day in the server's own time zone
+function startOfDay(text) {
+  const [year, month, day] = text.split('-').map(Number)
+  return new Date(year, month - 1, day)
+}
+
+// The filters as Sequelize options for a query on the posts model: { where, include }.
+// Spread them into the query:  Post.findAll({ where: { status: 'published', ...where }, include, ... })
 //
-// status keeps only posts that belong to an issue with that status (posts in no issue are left out).
-// Dates follow the time zone of the database server: "from" starts at midnight of that day and "to" includes
-// the whole of that day.
-export function postFilterClause(filters, firstParam) {
-  const params = []
+// status keeps only posts that belong to an issue with that status (posts in no issue are left out), which is
+// an inner join to the issue. Dates follow the time zone of the server: "from" starts at midnight of that day
+// and "to" includes the whole of that day.
+export function postFilter(filters) {
+  const where = {}
+  const include = []
 
-  const add = (value) => {
-    params.push(value)
-    return `$${firstParam + params.length - 1}`
-  }
+  if (filters.category) where.category = filters.category
+  if (filters.sentiment) where.sentiment_label = filters.sentiment
 
-  let clause = ''
-
-  if (filters.category) clause += ` AND p.category = ${add(filters.category)}`
-  if (filters.sentiment) clause += ` AND p.sentiment_label = ${add(filters.sentiment)}`
   if (filters.status) {
-    clause += ` AND p.cluster_id IN (SELECT c.id FROM clusters c WHERE c.status = ${add(filters.status)})`
+    include.push({ model: Cluster, as: 'cluster', attributes: [], required: true, where: { status: filters.status } })
   }
-  if (filters.from) clause += ` AND p.created_at >= ${add(filters.from)}::date`
-  if (filters.to) clause += ` AND p.created_at < (${add(filters.to)}::date + 1)`
 
-  return { clause, params }
+  if (filters.from || filters.to) {
+    where.created_at = {}
+
+    if (filters.from) where.created_at[Op.gte] = startOfDay(filters.from)
+
+    if (filters.to) {
+      const end = startOfDay(filters.to)
+      end.setDate(end.getDate() + 1)
+      where.created_at[Op.lt] = end
+    }
+  }
+
+  return { where, include }
 }

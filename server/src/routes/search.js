@@ -1,8 +1,9 @@
 import { Router } from 'express'
 import rateLimit from 'express-rate-limit'
-import pool from '../db/pool.js'
+import { Op } from 'sequelize'
+import { Building, Cluster, Poll, Post } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
-import { EFFECTIVE_STATUS } from '../utils/pollResults.js'
+import { effectiveStatus } from '../utils/pollResults.js'
 
 const router = Router()
 
@@ -38,7 +39,7 @@ function escapeLike(text) {
 //   issues     grouped complaints, found by title, target or building name
 //   polls      found by question
 //   buildings  found by name or code
-// The trigram indexes on posts keep the text search fast. Every query uses parameters only.
+// Every query goes through the ORM, so the search text is always passed as a safe value.
 // ---------------------------------------------------------------
 router.get('/', async (req, res) => {
   const text = typeof req.query.q === 'string' ? req.query.q.trim().replace(/\s+/g, ' ') : ''
@@ -53,68 +54,93 @@ router.get('/', async (req, res) => {
 
   const like = `%${escapeLike(text)}%`
 
+  // Posts: a match in the target comes first, then a match in the text only (newest first inside each part)
+  const findPosts = async () => {
+    const columns = ['id', 'category', 'target', 'sentiment_label', 'content', 'created_at']
+    const order = [['created_at', 'DESC'], ['id', 'DESC']]
+
+    const byTarget = await Post.findAll({
+      attributes: columns,
+      where: { status: 'published', target: { [Op.iLike]: like } },
+      order,
+      limit: PER_GROUP,
+      raw: true
+    })
+
+    if (byTarget.length >= PER_GROUP) return byTarget
+
+    const byText = await Post.findAll({
+      attributes: columns,
+      where: { status: 'published', target: { [Op.notILike]: like }, content: { [Op.iLike]: like } },
+      order,
+      limit: PER_GROUP - byTarget.length,
+      raw: true
+    })
+
+    return [...byTarget, ...byText]
+  }
+
   const [posts, issues, polls, buildings] = await Promise.all([
-    pool.query(
-      `SELECT p.id, p.category, p.target, p.sentiment_label, LEFT(p.content, ${SNIPPET_LENGTH}) AS snippet, p.created_at
-       FROM posts p
-       WHERE p.status = 'published' AND (p.content ILIKE $1 OR p.target ILIKE $1)
-       ORDER BY (p.target ILIKE $1) DESC, p.created_at DESC, p.id DESC
-       LIMIT $2`,
-      [like, PER_GROUP]
-    ),
+    findPosts(),
 
-    pool.query(
-      `SELECT c.id, c.title, c.status, c.category, b.name AS building_name
-       FROM clusters c
-       LEFT JOIN buildings b ON b.id = c.building_id
-       WHERE c.title ILIKE $1 OR c.target ILIKE $1 OR b.name ILIKE $1
-       ORDER BY c.updated_at DESC, c.id DESC
-       LIMIT $2`,
-      [like, PER_GROUP]
-    ),
+    Cluster.findAll({
+      attributes: ['id', 'title', 'status', 'category'],
+      where: {
+        [Op.or]: [
+          { title: { [Op.iLike]: like } },
+          { target: { [Op.iLike]: like } },
+          { '$building.name$': { [Op.iLike]: like } }
+        ]
+      },
+      include: [{ model: Building, as: 'building', attributes: ['name'], required: false }],
+      order: [['updated_at', 'DESC'], ['id', 'DESC']],
+      limit: PER_GROUP
+    }),
 
-    pool.query(
-      `SELECT p.id, p.question, ${EFFECTIVE_STATUS} AS effective_status
-       FROM polls p
-       WHERE p.question ILIKE $1
-       ORDER BY p.created_at DESC, p.id DESC
-       LIMIT $2`,
-      [like, PER_GROUP]
-    ),
+    Poll.findAll({
+      attributes: ['id', 'question', 'status', 'opens_at', 'closes_at'],
+      where: { question: { [Op.iLike]: like } },
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: PER_GROUP,
+      raw: true
+    }),
 
-    pool.query(
-      `SELECT b.id, b.code, b.name
-       FROM buildings b
-       WHERE b.name ILIKE $1 OR b.code ILIKE $1
-       ORDER BY b.name
-       LIMIT $2`,
-      [like, PER_GROUP]
-    )
+    Building.findAll({
+      attributes: ['id', 'code', 'name'],
+      where: { [Op.or]: [{ name: { [Op.iLike]: like } }, { code: { [Op.iLike]: like } }] },
+      order: [['name', 'ASC']],
+      limit: PER_GROUP,
+      raw: true
+    })
   ])
 
   const result = {
     query: text,
-    posts: posts.rows.map((row) => ({
+    posts: posts.map((row) => ({
       id: row.id,
       category: row.category,
       target: row.target,
       sentiment: row.sentiment_label,
-      snippet: row.snippet,
+      snippet: row.content.slice(0, SNIPPET_LENGTH),
       createdAt: row.created_at
     })),
-    issues: issues.rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      category: row.category,
-      buildingName: row.building_name
-    })),
-    polls: polls.rows.map((row) => ({
+    issues: issues.map((instance) => {
+      const row = instance.get({ plain: true })
+
+      return {
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        category: row.category,
+        buildingName: row.building ? row.building.name : null
+      }
+    }),
+    polls: polls.map((row) => ({
       id: row.id,
       question: row.question,
-      status: row.effective_status
+      status: effectiveStatus(row)
     })),
-    buildings: buildings.rows.map((row) => ({
+    buildings: buildings.map((row) => ({
       id: row.id,
       code: row.code,
       name: row.name

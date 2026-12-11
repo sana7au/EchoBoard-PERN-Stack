@@ -1,8 +1,9 @@
 import { Router } from 'express'
-import pool from '../db/pool.js'
+import { Op, fn, col } from 'sequelize'
+import { Building, Cluster, OfficialResponse, Poll, Post } from '../db/models.js'
 import config from '../config/env.js'
 import { sentimentLabel } from '../utils/analytics.js'
-import { EFFECTIVE_STATUS } from '../utils/pollResults.js'
+import { statusWhere } from '../utils/pollResults.js'
 
 const router = Router()
 
@@ -37,119 +38,198 @@ function trendFor(thisWeek, lastWeek) {
   return 'flat'
 }
 
-const HAS_PUBLISHED_POST = `EXISTS (SELECT 1 FROM posts hp WHERE hp.cluster_id = c.id AND hp.status = 'published')`
+const DAY = 24 * 60 * 60 * 1000
 
-const FEEDBACK_SQL = `
-  SELECT COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::int AS this_week,
-         COUNT(*) FILTER (
-           WHERE created_at <= NOW() - INTERVAL '7 days' AND created_at > NOW() - INTERVAL '14 days'
-         )::int AS last_week,
-         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days' AND sentiment_label = 'positive')::int AS positive,
-         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days' AND sentiment_label = 'neutral')::int AS neutral,
-         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days' AND sentiment_label = 'negative')::int AS negative,
-         (AVG(sentiment_score) FILTER (WHERE created_at > NOW() - INTERVAL '7 days'))::double precision AS week_avg
-  FROM posts
-  WHERE status = 'published'`
+// Published posts of each issue inside a time window, as a Map(issueId -> count)
+async function postsPerIssue(where) {
+  const counted = await Post.findAll({
+    attributes: ['cluster_id', [fn('COUNT', col('id')), 'total']],
+    where: { status: 'published', cluster_id: { [Op.ne]: null }, ...where },
+    group: ['cluster_id'],
+    raw: true
+  })
+
+  return new Map(counted.map((row) => [row.cluster_id, Number(row.total)]))
+}
+
+// An issue is public only while it still holds a published post (its stored report_count)
+const VISIBLE_ISSUE = { report_count: { [Op.gt]: 0 } }
+
+// ---------------------------------------------------------------
+// The numbers of the page, one function per block (all of them run at the same time)
+// ---------------------------------------------------------------
+
+// Feedback counters and the mood of the week
+async function loadFeedback(now) {
+  const weekAgo = new Date(now - 7 * DAY)
+  const twoWeeksAgo = new Date(now - 14 * DAY)
+
+  const [total, lastWeek, thisWeekGroups] = await Promise.all([
+    Post.count({ where: { status: 'published' } }),
+    Post.count({ where: { status: 'published', created_at: { [Op.lte]: weekAgo, [Op.gt]: twoWeeksAgo } } }),
+    Post.findAll({
+      attributes: ['sentiment_label', [fn('COUNT', col('id')), 'total'], [fn('SUM', col('sentiment_score')), 'score_sum']],
+      where: { status: 'published', created_at: { [Op.gt]: weekAgo } },
+      group: ['sentiment_label'],
+      raw: true
+    })
+  ])
+
+  const week = { positive: 0, neutral: 0, negative: 0, sum: 0, count: 0 }
+
+  for (const row of thisWeekGroups) {
+    week[row.sentiment_label] = Number(row.total)
+    week.count += Number(row.total)
+    week.sum += Number(row.score_sum)
+  }
+
+  return {
+    total,
+    this_week: week.count,
+    last_week: lastWeek,
+    positive: week.positive,
+    neutral: week.neutral,
+    negative: week.negative,
+    week_avg: week.count > 0 ? week.sum / week.count : null
+  }
+}
 
 // Issue counts and the accountability numbers. The response time runs from the first published report
-// to the FIRST Acknowledged history row (plan Section 7.5), like the analytics and the timeline.
-const ISSUES_SQL = `
-  WITH scope AS (
-    SELECT c.id, c.status, s.first_reported_at, h.acknowledged_at, h.resolved_at
-    FROM clusters c
-    JOIN LATERAL (
-      SELECT COUNT(*)::int AS reports, MIN(p.created_at) AS first_reported_at
-      FROM posts p
-      WHERE p.cluster_id = c.id AND p.status = 'published'
-    ) s ON s.reports > 0
-    LEFT JOIN LATERAL (
-      SELECT MIN(sh.changed_at) FILTER (WHERE sh.new_status = 'acknowledged') AS acknowledged_at,
-             MAX(sh.changed_at) FILTER (WHERE sh.new_status = 'resolved') AS resolved_at
-      FROM cluster_status_history sh
-      WHERE sh.cluster_id = c.id
-    ) h ON TRUE
-  )
-  SELECT COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE status <> 'resolved')::int AS active,
-         COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
-         COUNT(*) FILTER (WHERE status = 'resolved' AND resolved_at > NOW() - INTERVAL '30 days')::int AS resolved_last_30,
-         COUNT(*) FILTER (WHERE acknowledged_at IS NOT NULL)::int AS acknowledged,
-         (AVG(GREATEST(0, EXTRACT(EPOCH FROM (acknowledged_at - first_reported_at)) * 1000))
-           FILTER (WHERE acknowledged_at IS NOT NULL))::double precision AS avg_response_ms
-  FROM scope`
+// to the FIRST acknowledgement (plan Section 7.5), like the analytics and the timeline.
+async function loadIssues(now) {
+  const issues = await Cluster.findAll({
+    attributes: ['status', 'first_reported_at', 'acknowledged_at', 'resolved_at'],
+    where: VISIBLE_ISSUE,
+    raw: true
+  })
 
-const RESPONSES_SQL = `
-  SELECT COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE r.created_at > NOW() - INTERVAL '30 days')::int AS last_30
-  FROM official_responses r
-  JOIN clusters c ON c.id = r.cluster_id
-  WHERE ${HAS_PUBLISHED_POST}`
+  let active = 0
+  let resolved = 0
+  let resolvedLast30 = 0
+  let acknowledged = 0
+  let responseMsTotal = 0
 
-const POLLS_SQL = `
-  SELECT COUNT(*)::int AS open
-  FROM polls p
-  WHERE ${EFFECTIVE_STATUS} = 'open'`
+  for (const issue of issues) {
+    if (issue.status === 'resolved') {
+      resolved += 1
+      if (issue.resolved_at && new Date(issue.resolved_at).getTime() > now - 30 * DAY) resolvedLast30 += 1
+    } else {
+      active += 1
+    }
+
+    if (issue.acknowledged_at) {
+      acknowledged += 1
+      responseMsTotal += Math.max(0, new Date(issue.acknowledged_at).getTime() - new Date(issue.first_reported_at).getTime())
+    }
+  }
+
+  return {
+    total: issues.length,
+    active,
+    resolved,
+    resolved_last_30: resolvedLast30,
+    acknowledged,
+    avg_response_ms: acknowledged > 0 ? responseMsTotal / acknowledged : null
+  }
+}
+
+// Official responses on public issues. The admin who wrote one (admin_id) is never read.
+async function loadResponses(now) {
+  const visibleIssue = [{ model: Cluster, as: 'cluster', attributes: [], required: true, where: VISIBLE_ISSUE }]
+
+  const [total, last30] = await Promise.all([
+    OfficialResponse.count({ include: visibleIssue }),
+    OfficialResponse.count({ include: visibleIssue, where: { created_at: { [Op.gt]: new Date(now - 30 * DAY) } } })
+  ])
+
+  return { total, last_30: last30 }
+}
 
 // Trending = unresolved issues with the most new reports this week, then the most me-toos, then the most reports
-const TRENDING_SQL = `
-  SELECT c.id, c.title, c.category, c.target, c.status, c.building_id, b.name AS building_name,
-         s.reports, s.avg_sentiment, s.first_reported_at, s.this_week, s.last_week, v.supporters
-  FROM clusters c
-  LEFT JOIN buildings b ON b.id = c.building_id
-  JOIN LATERAL (
-    SELECT COUNT(*)::int AS reports,
-           (AVG(p.sentiment_score))::double precision AS avg_sentiment,
-           MIN(p.created_at) AS first_reported_at,
-           COUNT(*) FILTER (WHERE p.created_at > NOW() - INTERVAL '7 days')::int AS this_week,
-           COUNT(*) FILTER (
-             WHERE p.created_at <= NOW() - INTERVAL '7 days' AND p.created_at > NOW() - INTERVAL '14 days'
-           )::int AS last_week
-    FROM posts p
-    WHERE p.cluster_id = c.id AND p.status = 'published'
-  ) s ON s.reports > 0
-  LEFT JOIN LATERAL (
-    SELECT COUNT(*)::int AS supporters FROM cluster_votes cv WHERE cv.cluster_id = c.id
-  ) v ON TRUE
-  WHERE c.status <> 'resolved'
-  ORDER BY s.this_week DESC, v.supporters DESC, s.reports DESC, c.id DESC
-  LIMIT $1`
+async function loadTrending(now) {
+  const [issues, thisWeek, lastWeek] = await Promise.all([
+    Cluster.findAll({
+      attributes: ['id', 'title', 'category', 'target', 'status', 'building_id', 'report_count', 'avg_sentiment', 'first_reported_at', 'supporter_count'],
+      where: { ...VISIBLE_ISSUE, status: { [Op.ne]: 'resolved' } },
+      include: [{ model: Building, as: 'building', attributes: ['name'], required: false }]
+    }),
+    postsPerIssue({ created_at: { [Op.gt]: new Date(now - 7 * DAY) } }),
+    postsPerIssue({ created_at: { [Op.lte]: new Date(now - 7 * DAY), [Op.gt]: new Date(now - 14 * DAY) } })
+  ])
 
-const LATEST_SQL = `
-  SELECT p.id, p.category, p.target, p.content, p.sentiment_label, p.created_at, b.name AS building_name,
-         (SELECT COUNT(*)::int FROM post_votes pv WHERE pv.post_id = p.id) AS me_too
-  FROM posts p
-  LEFT JOIN buildings b ON b.id = p.building_id
-  WHERE p.status = 'published'
-  ORDER BY p.created_at DESC, p.id DESC
-  LIMIT $1`
+  return issues
+    .map((instance) => {
+      const row = instance.get({ plain: true })
 
-// The admin who wrote a response (admin_id) is never read
-const RECENT_SQL = `
-  SELECT r.id, r.body, r.created_at, c.id AS issue_id, c.title AS issue_title, c.status AS issue_status
-  FROM official_responses r
-  JOIN clusters c ON c.id = r.cluster_id
-  WHERE ${HAS_PUBLISHED_POST}
-  ORDER BY r.created_at DESC, r.id DESC
-  LIMIT $1`
+      return {
+        ...row,
+        building_name: row.building ? row.building.name : null,
+        this_week: thisWeek.get(row.id) || 0,
+        last_week: lastWeek.get(row.id) || 0
+      }
+    })
+    .sort(
+      (a, b) =>
+        b.this_week - a.this_week ||
+        b.supporter_count - a.supporter_count ||
+        b.report_count - a.report_count ||
+        (a.id < b.id ? 1 : -1)
+    )
+    .slice(0, TRENDING_LIMIT)
+}
+
+async function loadLatest() {
+  const found = await Post.findAll({
+    attributes: ['id', 'category', 'target', 'content', 'sentiment_label', 'created_at', 'upvote_count'],
+    where: { status: 'published' },
+    include: [{ model: Building, as: 'building', attributes: ['name'], required: false }],
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
+    limit: FEEDBACK_LIMIT
+  })
+
+  return found.map((instance) => {
+    const row = instance.get({ plain: true })
+    return { ...row, building_name: row.building ? row.building.name : null, me_too: row.upvote_count }
+  })
+}
+
+async function loadRecentResponses() {
+  const found = await OfficialResponse.findAll({
+    attributes: ['id', 'body', 'created_at'],
+    include: [{ model: Cluster, as: 'cluster', attributes: ['id', 'title', 'status'], required: true, where: VISIBLE_ISSUE }],
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
+    limit: RESPONSE_LIMIT
+  })
+
+  return found.map((instance) => {
+    const row = instance.get({ plain: true })
+
+    return {
+      id: row.id,
+      body: row.body,
+      created_at: row.created_at,
+      issue_id: row.cluster.id,
+      issue_title: row.cluster.title,
+      issue_status: row.cluster.status
+    }
+  })
+}
 
 // ---------------------------------------------------------------
 // GET /api/home/overview   (public)
 // ---------------------------------------------------------------
 router.get('/overview', async (req, res) => {
-  const [feedback, issues, responses, polls, trending, latest, recent] = await Promise.all([
-    pool.query(FEEDBACK_SQL),
-    pool.query(ISSUES_SQL),
-    pool.query(RESPONSES_SQL),
-    pool.query(POLLS_SQL),
-    pool.query(TRENDING_SQL, [TRENDING_LIMIT]),
-    pool.query(LATEST_SQL, [FEEDBACK_LIMIT]),
-    pool.query(RECENT_SQL, [RESPONSE_LIMIT])
-  ])
+  const now = Date.now()
 
-  const f = feedback.rows[0]
-  const i = issues.rows[0]
-  const r = responses.rows[0]
+  const [f, i, r, openPolls, trending, latest, recent] = await Promise.all([
+    loadFeedback(now),
+    loadIssues(now),
+    loadResponses(now),
+    Poll.count({ where: statusWhere('open') }),
+    loadTrending(now),
+    loadLatest(),
+    loadRecentResponses()
+  ])
 
   // The mood of the week: counts are always shown, the average only for a big enough group
   const pulseSmall = f.this_week > 0 && f.this_week < config.minGroupSize
@@ -169,7 +249,7 @@ router.get('/overview', async (req, res) => {
       },
       issues: { total: i.total, active: i.active, resolved: i.resolved, resolvedLast30: i.resolved_last_30 },
       responses: { total: r.total, last30: r.last_30 },
-      polls: { open: polls.rows[0].open }
+      polls: { open: openPolls }
     },
     pulse: {
       posts: f.this_week,
@@ -186,7 +266,7 @@ router.get('/overview', async (req, res) => {
       resolutionRate: i.total > 0 ? round((i.resolved / i.total) * 100, 0) : null,
       averageResponseMs: i.avg_response_ms === null ? null : Math.round(i.avg_response_ms)
     },
-    trendingIssues: trending.rows.map((row) => {
+    trendingIssues: trending.map((row) => {
       const average = round(row.avg_sentiment, 3)
 
       return {
@@ -196,16 +276,16 @@ router.get('/overview', async (req, res) => {
         target: row.target,
         status: row.status,
         building: row.building_id ? { id: row.building_id, name: row.building_name } : null,
-        reports: row.reports,
+        reports: row.report_count,
         thisWeek: row.this_week,
         lastWeek: row.last_week,
         trend: trendFor(row.this_week, row.last_week),
-        supporters: row.supporters,
+        supporters: row.supporter_count,
         sentiment: sentimentLabel(average),
         firstReportedAt: row.first_reported_at
       }
     }),
-    latestFeedback: latest.rows.map((row) => ({
+    latestFeedback: latest.map((row) => ({
       id: row.id,
       category: row.category,
       target: row.target,
@@ -215,7 +295,7 @@ router.get('/overview', async (req, res) => {
       meToo: row.me_too,
       createdAt: row.created_at
     })),
-    recentResponses: recent.rows.map((row) => ({
+    recentResponses: recent.map((row) => ({
       id: row.id,
       issueId: row.issue_id,
       issueTitle: row.issue_title,

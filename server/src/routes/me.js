@@ -1,8 +1,19 @@
 import { Router } from 'express'
-import pool from '../db/pool.js'
+import { Op, fn, col } from 'sequelize'
+import {
+  Building,
+  Cluster,
+  ClusterVote,
+  Poll,
+  PollOption,
+  PollVote,
+  PollVoteOption,
+  Post,
+  PostVote
+} from '../db/models.js'
 import { checkNotBanned, requireAuth, requireStudent } from '../middleware/auth.js'
 import { voterHash } from '../utils/hmac.js'
-import { EFFECTIVE_STATUS } from '../utils/pollResults.js'
+import { effectiveStatus } from '../utils/pollResults.js'
 
 const router = Router()
 
@@ -10,6 +21,74 @@ const router = Router()
 const guards = [requireAuth, requireStudent, checkNotBanned]
 
 const LIST_LIMIT = 30
+const SNIPPET_LENGTH = 160
+
+// ---------------------------------------------------------------
+// The poll votes of one person. The per-poll voter hash is different for every poll, so it is worked out for each
+// recent poll and only hashes are looked up in the database. Returns { total, items }.
+// ---------------------------------------------------------------
+async function loadPollVotes(userId) {
+  const polls = await Poll.findAll({
+    attributes: ['id'],
+    order: [['created_at', 'DESC']],
+    limit: 1000,
+    raw: true
+  })
+
+  if (polls.length === 0) return { total: 0, items: [] }
+
+  const where = {
+    [Op.or]: polls.map((poll) => ({ poll_id: poll.id, voter_hash: voterHash(poll.id, userId) }))
+  }
+
+  const [total, votes] = await Promise.all([
+    PollVote.count({ where }),
+    PollVote.findAll({
+      attributes: ['id', 'poll_id', 'created_at'],
+      where,
+      order: [['created_at', 'DESC']],
+      limit: LIST_LIMIT,
+      raw: true
+    })
+  ])
+
+  if (votes.length === 0) return { total, items: [] }
+
+  const [pollRows, chosen] = await Promise.all([
+    Poll.findAll({
+      attributes: ['id', 'question', 'status', 'opens_at', 'closes_at'],
+      where: { id: { [Op.in]: votes.map((vote) => vote.poll_id) } },
+      raw: true
+    }),
+    PollVoteOption.findAll({
+      attributes: ['vote_id'],
+      where: { vote_id: { [Op.in]: votes.map((vote) => vote.id) } },
+      include: [{ model: PollOption, as: 'option', attributes: ['option_text', 'position'], required: true }],
+      raw: true,
+      nest: true
+    })
+  ])
+
+  const pollById = new Map(pollRows.map((poll) => [poll.id, poll]))
+
+  const items = votes.map((vote) => {
+    const poll = pollById.get(vote.poll_id)
+
+    return {
+      id: poll.id,
+      question: poll.question,
+      effective_status: effectiveStatus(poll),
+      closes_at: poll.closes_at,
+      voted_at: vote.created_at,
+      chosen: chosen
+        .filter((entry) => entry.vote_id === vote.id)
+        .sort((a, b) => a.option.position - b.option.position)
+        .map((entry) => entry.option.option_text)
+    }
+  })
+
+  return { total, items }
+}
 
 // ---------------------------------------------------------------
 // GET /api/me/activity
@@ -18,112 +97,107 @@ const LIST_LIMIT = 30
 // out on the server from the token, so this answers only the person who asks and nobody else.
 // ---------------------------------------------------------------
 router.get('/activity', guards, async (req, res) => {
-  // The per-poll voter hash is different for every poll, so it is worked out for each recent poll
-  const polls = await pool.query('SELECT id FROM polls ORDER BY created_at DESC LIMIT 1000')
-  const pollIds = polls.rows.map((row) => row.id)
-  const hashes = pollIds.map((pollId) => voterHash(pollId, req.user.id))
+  const meTooWhere = { activity_hash: req.activityHash }
+  const publishedPost = [{ model: Post, as: 'post', attributes: [], required: true, where: { status: 'published' } }]
 
-  const [postStats, recentPosts, meToos, issueSupports, pollVotes] = await Promise.all([
-    pool.query(
-      `SELECT COUNT(*) FILTER (WHERE status = 'published')::int AS live,
-              COUNT(*) FILTER (WHERE status = 'held')::int AS held,
-              COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected
-       FROM posts
-       WHERE author_hash = $1`,
-      [req.authorHash]
-    ),
+  const [postStats, recentPosts, meTooTotal, meToos, supportTotal, issueSupports, pollVotes] = await Promise.all([
+    Post.findAll({
+      attributes: ['status', [fn('COUNT', col('id')), 'total']],
+      where: { author_hash: req.authorHash },
+      group: ['status'],
+      raw: true
+    }),
 
-    pool.query(
-      `SELECT p.id, p.category, p.target, p.status, p.sentiment_label, p.created_at,
-              (SELECT COUNT(*)::int FROM post_votes v WHERE v.post_id = p.id) AS upvotes
-       FROM posts p
-       WHERE p.author_hash = $1 AND p.status <> 'deleted'
-       ORDER BY p.created_at DESC, p.id DESC
-       LIMIT 5`,
-      [req.authorHash]
-    ),
+    Post.findAll({
+      attributes: ['id', 'category', 'target', 'status', 'sentiment_label', 'created_at', 'upvote_count'],
+      where: { author_hash: req.authorHash, status: { [Op.ne]: 'deleted' } },
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: 5,
+      raw: true
+    }),
 
-    pool.query(
-      `SELECT p.id, p.category, p.target, p.sentiment_label, LEFT(p.content, 160) AS snippet,
-              pv.created_at, COUNT(*) OVER()::int AS total
-       FROM post_votes pv
-       JOIN posts p ON p.id = pv.post_id
-       WHERE pv.activity_hash = $1 AND p.status = 'published'
-       ORDER BY pv.created_at DESC
-       LIMIT ${LIST_LIMIT}`,
-      [req.activityHash]
-    ),
+    PostVote.count({ where: meTooWhere, include: publishedPost }),
 
-    pool.query(
-      `SELECT c.id, c.title, c.status, c.category, c.target, b.name AS building_name,
-              cv.created_at, COUNT(*) OVER()::int AS total
-       FROM cluster_votes cv
-       JOIN clusters c ON c.id = cv.cluster_id
-       LEFT JOIN buildings b ON b.id = c.building_id
-       WHERE cv.activity_hash = $1
-       ORDER BY cv.created_at DESC
-       LIMIT ${LIST_LIMIT}`,
-      [req.activityHash]
-    ),
+    PostVote.findAll({
+      attributes: ['created_at'],
+      where: meTooWhere,
+      include: [
+        {
+          model: Post,
+          as: 'post',
+          attributes: ['id', 'category', 'target', 'sentiment_label', 'content'],
+          required: true,
+          where: { status: 'published' }
+        }
+      ],
+      order: [['created_at', 'DESC']],
+      limit: LIST_LIMIT
+    }),
 
-    pollIds.length === 0
-      ? Promise.resolve({ rows: [] })
-      : pool.query(
-          `SELECT p.id, p.question, ${EFFECTIVE_STATUS} AS effective_status, p.closes_at,
-                  pv.created_at AS voted_at,
-                  COALESCE(array_agg(o.option_text ORDER BY o.position) FILTER (WHERE o.id IS NOT NULL), '{}') AS chosen,
-                  COUNT(*) OVER()::int AS total
-           FROM unnest($1::uuid[], $2::text[]) AS t(poll_id, voter_hash)
-           JOIN poll_votes pv ON pv.poll_id = t.poll_id AND pv.voter_hash = t.voter_hash
-           JOIN polls p ON p.id = pv.poll_id
-           LEFT JOIN poll_vote_options vo ON vo.vote_id = pv.id
-           LEFT JOIN poll_options o ON o.id = vo.option_id
-           GROUP BY p.id, pv.created_at
-           ORDER BY pv.created_at DESC
-           LIMIT ${LIST_LIMIT}`,
-          [pollIds, hashes]
-        )
+    ClusterVote.count({ where: meTooWhere }),
+
+    ClusterVote.findAll({
+      attributes: ['created_at'],
+      where: meTooWhere,
+      include: [
+        {
+          model: Cluster,
+          as: 'cluster',
+          attributes: ['id', 'title', 'status', 'category', 'target'],
+          required: true,
+          include: [{ model: Building, as: 'building', attributes: ['name'], required: false }]
+        }
+      ],
+      order: [['created_at', 'DESC']],
+      limit: LIST_LIMIT
+    }),
+
+    loadPollVotes(req.user.id)
   ])
 
-  const stats = postStats.rows[0]
-  const totalOf = (result) => (result.rows.length > 0 ? result.rows[0].total : 0)
+  const stats = { published: 0, held: 0, rejected: 0 }
+  for (const row of postStats) if (row.status in stats) stats[row.status] = Number(row.total)
 
   return res.json({
     summary: {
-      posts: stats.live + stats.held + stats.rejected,
-      livePosts: stats.live,
+      posts: stats.published + stats.held + stats.rejected,
+      livePosts: stats.published,
       heldPosts: stats.held,
-      meToos: totalOf(meToos),
-      issueSupports: totalOf(issueSupports),
-      pollVotes: totalOf(pollVotes)
+      meToos: meTooTotal,
+      issueSupports: supportTotal,
+      pollVotes: pollVotes.total
     },
-    recentPosts: recentPosts.rows.map((row) => ({
+    recentPosts: recentPosts.map((row) => ({
       id: row.id,
       category: row.category,
       target: row.target,
       status: row.status,
       sentiment: row.sentiment_label,
-      upvotes: row.upvotes,
+      upvotes: row.upvote_count,
       createdAt: row.created_at
     })),
-    meToos: meToos.rows.map((row) => ({
-      id: row.id,
-      category: row.category,
-      target: row.target,
-      sentiment: row.sentiment_label,
-      snippet: row.snippet,
-      createdAt: row.created_at
-    })),
-    issueSupports: issueSupports.rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      category: row.category,
-      target: row.target,
-      buildingName: row.building_name,
-      createdAt: row.created_at
-    })),
-    pollVotes: pollVotes.rows.map((row) => ({
+    meToos: meToos
+      .map((instance) => instance.get({ plain: true }))
+      .map((row) => ({
+        id: row.post.id,
+        category: row.post.category,
+        target: row.post.target,
+        sentiment: row.post.sentiment_label,
+        snippet: row.post.content.slice(0, SNIPPET_LENGTH),
+        createdAt: row.created_at
+      })),
+    issueSupports: issueSupports
+      .map((instance) => instance.get({ plain: true }))
+      .map((row) => ({
+        id: row.cluster.id,
+        title: row.cluster.title,
+        status: row.cluster.status,
+        category: row.cluster.category,
+        target: row.cluster.target,
+        buildingName: row.cluster.building ? row.cluster.building.name : null,
+        createdAt: row.created_at
+      })),
+    pollVotes: pollVotes.items.map((row) => ({
       id: row.id,
       question: row.question,
       status: row.effective_status,

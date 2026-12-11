@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import pool from '../db/pool.js'
+import { Notification } from '../db/models.js'
 import { AppError } from '../middleware/errors.js'
 import { requireAuth, requireStudent } from '../middleware/auth.js'
 import { activityHash } from '../utils/hmac.js'
@@ -69,9 +69,9 @@ function formatNotification(row) {
 // What the bell asks every 30 seconds. It first creates any notifications the person has not got yet.
 // ---------------------------------------------------------------
 router.get('/unread-count', async (req, res) => {
-  await syncNotifications(pool, req.user)
+  await syncNotifications(req.user)
 
-  const unreadCount = await countUnread(pool, activityHash(req.user.id))
+  const unreadCount = await countUnread(activityHash(req.user.id))
 
   return res.json({ unreadCount })
 })
@@ -84,24 +84,28 @@ router.get('/', async (req, res) => {
   const query = parseListQuery(req.query)
   const recipient = activityHash(req.user.id)
 
-  await syncNotifications(pool, req.user)
+  await syncNotifications(req.user)
 
-  const result = await pool.query(
-    `SELECT id, event_key, title, message, link, is_read, created_at, COUNT(*) OVER()::int AS total
-     FROM notifications
-     WHERE recipient_hash = $1 ${query.unread === '1' ? 'AND is_read = FALSE' : ''}
-     ORDER BY created_at DESC, id DESC
-     LIMIT $2 OFFSET $3`,
-    [recipient, query.limit, query.offset]
-  )
+  const where = { recipient_hash: recipient }
+  if (query.unread === '1') where.is_read = false
 
-  const total = result.rows.length > 0 ? result.rows[0].total : 0
+  const [total, rows] = await Promise.all([
+    Notification.count({ where }),
+    Notification.findAll({
+      attributes: ['id', 'event_key', 'title', 'message', 'link', 'is_read', 'created_at'],
+      where,
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: query.limit,
+      offset: query.offset,
+      raw: true
+    })
+  ])
 
   return res.json({
-    notifications: result.rows.map(formatNotification),
+    notifications: rows.map(formatNotification),
     total,
-    hasMore: query.offset + result.rows.length < total,
-    unreadCount: await countUnread(pool, recipient)
+    hasMore: query.offset + rows.length < total,
+    unreadCount: await countUnread(recipient)
   })
 })
 
@@ -110,12 +114,12 @@ router.get('/', async (req, res) => {
 // Registered above /:id/read so Express never reads "read-all" as an id.
 // ---------------------------------------------------------------
 router.post('/read-all', async (req, res) => {
-  const updated = await pool.query(
-    `UPDATE notifications SET is_read = TRUE WHERE recipient_hash = $1 AND is_read = FALSE RETURNING id`,
-    [activityHash(req.user.id)]
+  const [updated] = await Notification.update(
+    { is_read: true },
+    { where: { recipient_hash: activityHash(req.user.id), is_read: false } }
   )
 
-  return res.json({ message: 'All notifications marked as read.', updated: updated.rowCount, unreadCount: 0 })
+  return res.json({ message: 'All notifications marked as read.', updated, unreadCount: 0 })
 })
 
 // ---------------------------------------------------------------
@@ -130,16 +134,16 @@ router.patch('/:id/read', async (req, res) => {
 
   const recipient = activityHash(req.user.id)
 
-  const updated = await pool.query(
-    'UPDATE notifications SET is_read = TRUE WHERE id = $1 AND recipient_hash = $2 RETURNING id',
-    [req.params.id, recipient]
+  const [updated] = await Notification.update(
+    { is_read: true },
+    { where: { id: req.params.id, recipient_hash: recipient } }
   )
 
-  if (updated.rowCount === 0) {
+  if (updated === 0) {
     throw new AppError(404, 'NOT_FOUND', 'Notification not found.')
   }
 
-  return res.json({ message: 'Marked as read.', unreadCount: await countUnread(pool, recipient) })
+  return res.json({ message: 'Marked as read.', unreadCount: await countUnread(recipient) })
 })
 
 export default router
