@@ -13,7 +13,7 @@ export function NotificationsProvider({ children }) {
   const { user } = useAuth()
 
   // Guests and visitors have nothing to follow, so nothing is asked for them
-  const userId = user && user.role !== 'guest' ? user.id : ''
+  const userId = user && user.role === 'student' ? user.id : ''
 
   // The count is stamped with the person it belongs to, so a new person never sees the old person's number
   const [count, setCount] = useState({ userId: '', unread: 0 })

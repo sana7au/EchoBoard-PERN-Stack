@@ -61,6 +61,7 @@ function AvatarMenu() {
             </div>
 
             <div className="pt-1">
+            {user.role === 'student' && (<>
               <Link to="/me/activity" onClick={() => setOpen(false)} className={dropdownItem}>
                 <UserIcon size={16} aria-hidden="true" />
                 My activity
@@ -69,6 +70,8 @@ function AvatarMenu() {
                 <Bell size={16} aria-hidden="true" />
                 Notifications
               </Link>
+            </>
+            )}
               <Link to="/account" onClick={() => setOpen(false)} className={dropdownItem}>
                 <Settings size={16} aria-hidden="true" />
                 Account
@@ -211,7 +214,7 @@ useEffect(() => {
             <div className="hidden items-center gap-1.5 min-[900px]:flex">
               {user ? (
                 <>
-                  {user.role !== 'guest' && (
+                  {user.role === 'student' && (
                     <Link
                       to="/notifications"
                       aria-label={

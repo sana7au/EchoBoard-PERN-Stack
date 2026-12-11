@@ -4,7 +4,6 @@ import { ArrowLeft, CalendarClock, CircleAlert, CircleCheck, EyeOff, Lock, Radio
 import { api } from '../lib/api.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useToast } from '../components/Toast.jsx'
-import { gateStatus } from '../lib/gates.js'
 import { formatDateTime } from '../lib/feed.js'
 import { TARGET_ICONS, TAB_PATH_BY_STATUS, TYPE_INFO, displayStatus, formatRemaining } from '../lib/polls.js'
 import { usePoll } from '../lib/usePoll.js'
@@ -176,7 +175,8 @@ export default function PollDetail() {
   const type = TYPE_INFO[poll.type] || TYPE_INFO.single
   const TypeIcon = type.icon
 
-  const locked = gateStatus(user, 'vote_poll') !== 'ok'
+  const isStudent = Boolean(user) && user.role === 'student'
+  const hideVotePanel = status === 'open' && !isStudent
   const hiddenNow = results && results.visible === false
   const myOptions = poll.options.filter((option) => (poll.myOptionIds || []).includes(option.id))
 
@@ -231,6 +231,7 @@ export default function PollDetail() {
         </section>
 
         {/* Vote panel, or what replaces it */}
+      {!hideVotePanel && (
         <section className="lp-card mt-4 p-5 sm:p-6" aria-label="Your vote">
           {status === 'open' && poll.hasVoted && (
             <div className="flex items-start gap-3 rounded-2xl bg-[#e6f5f0] p-4">
@@ -256,7 +257,6 @@ export default function PollDetail() {
                 onToggle={toggle}
                 onSubmit={() => requireAction('vote_poll', submitVote)}
                 submitting={submitting}
-                locked={locked}
               />
             </>
           )}
@@ -291,6 +291,7 @@ export default function PollDetail() {
             </div>
           )}
         </section>
+      )}
 
         {/* Results */}
         <section className="lp-card mt-4 p-5 sm:p-6" aria-label="Results">

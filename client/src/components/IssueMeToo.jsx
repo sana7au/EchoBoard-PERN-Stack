@@ -1,7 +1,6 @@
 import { useState } from 'react'
-import { Lock, ThumbsUp } from 'lucide-react'
+import { ThumbsUp } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { gateStatus } from '../lib/gates.js'
 
 const base =
   'inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-deep-teal'
@@ -17,16 +16,25 @@ export default function IssueMeToo({ issue, onMeToo }) {
   const { user } = useAuth()
   const [popped, setPopped] = useState(false)
 
-  const locked = gateStatus(user, 'me_too') !== 'ok'
-  const supported = Boolean(issue.supported)
+const isStudent = Boolean(user) && user.role === 'student'
+const supported = Boolean(issue.supported)
 
-  const handleClick = () => {
-    // The small pop only plays for a real, new me-too
-    if (!locked && !supported) setPopped(true)
-    onMeToo(issue)
-  }
+const handleClick = () => {
+  if (!supported) setPopped(true)
+  onMeToo(issue)
+}
 
-  const label = `Me too, ${issue.supporters} so far${supported ? ', you said me too' : ''}${locked ? ' (locked)' : ''}`
+if (!isStudent) {
+  return (
+    <span className={`${base} border-[#e7e1d3] bg-off-white text-text-muted`}>
+      <ThumbsUp size={15} aria-hidden="true" />
+      Me too
+      <span className="font-semibold text-deep-teal">{issue.supporters}</span>
+    </span>
+  )
+}
+
+const label = `Me too, ${issue.supporters} so far${supported ? ', you said me too' : ''}`
 
   return (
     <button
@@ -39,7 +47,6 @@ export default function IssueMeToo({ issue, onMeToo }) {
       <ThumbsUp size={15} aria-hidden="true" className={popped ? 'feed-pop' : ''} />
       Me too
       <span className={`font-semibold ${supported ? 'text-white' : 'text-deep-teal'}`}>{issue.supporters}</span>
-      {locked && <Lock size={13} aria-hidden="true" />}
     </button>
   )
 }

@@ -1,7 +1,6 @@
 import { useState } from 'react'
-import { Check, Flag, Lock, ThumbsUp } from 'lucide-react'
+import { Check, Flag, ThumbsUp } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { gateStatus } from '../lib/gates.js'
 
 const base =
   'inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-deep-teal'
@@ -18,20 +17,27 @@ export default function PostActions({ post, onMeToo, onReport }) {
   const { user } = useAuth()
   const [popped, setPopped] = useState(false)
 
-  const meTooLocked = gateStatus(user, 'me_too') !== 'ok'
-  const reportLocked = gateStatus(user, 'report_post') !== 'ok'
-  const supported = Boolean(post.supported)
+  const isStudent = Boolean(user) && user.role === 'student'
+const supported = Boolean(post.supported)
 
-  const handleMeToo = () => {
-    // The small pop only plays for a real, new me-too
-    if (!meTooLocked && !post.mine && !supported) setPopped(true)
-    onMeToo(post)
-  }
+const handleMeToo = () => {
+  if (!post.mine && !supported) setPopped(true)
+  onMeToo(post)
+}
 
-  const meTooLabel =
-    `Me too, ${post.upvotes} so far` +
-    (supported ? ', you said me too' : '') +
-    (meTooLocked ? ' (locked)' : '')
+if (!isStudent) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className={`${base} border-[#e7e1d3] bg-off-white text-text-muted`}>
+        <ThumbsUp size={15} aria-hidden="true" />
+        Me too
+        <span className="font-semibold text-deep-teal">{post.upvotes}</span>
+      </span>
+    </div>
+  )
+}
+
+const meTooLabel = `Me too, ${post.upvotes} so far` + (supported ? ', you said me too' : '')
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -49,7 +55,6 @@ export default function PostActions({ post, onMeToo, onReport }) {
         <ThumbsUp size={15} aria-hidden="true" className={popped ? 'feed-pop' : ''} />
         Me too
         <span className={`font-semibold ${supported ? 'text-white' : 'text-deep-teal'}`}>{post.upvotes}</span>
-        {meTooLocked && <Lock size={13} aria-hidden="true" />}
       </button>
 
       {!post.mine &&
@@ -66,8 +71,7 @@ export default function PostActions({ post, onMeToo, onReport }) {
             className={`${base} ${idle}`}
           >
             <Flag size={15} aria-hidden="true" />
-            Report
-            {reportLocked && <Lock size={13} aria-hidden="true" />}
+            Report this post
           </button>
         ))}
     </div>
