@@ -25,6 +25,26 @@ function getTransporter() {
   return transporter
 }
 
+function parseFrom(from) {
+  const match = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(from)
+  return match ? { name: match[1].trim() || 'EchoBoard', email: match[2].trim() } : { name: 'EchoBoard', email: from.trim() }
+}
+
+async function deliver(transport, { to, subject, text, html }) {
+  if (config.mail.brevoKey) {
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': config.mail.brevoKey, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ sender: parseFrom(config.mail.from), to: [{ email: to }], subject, textContent: text, htmlContent: html })
+    })
+
+    if (!response.ok) throw new Error(`Brevo API error ${response.status}`)
+    return
+  }
+
+  await transport.sendMail({ from: config.mail.from, to, subject, text, html })
+}
+
 // Checks the SMTP settings without sending anything: connects and logs in.
 // Used by `npm run mail:check`. Returns { configured, ok, message, code }.
 export async function verifyMailer() {
@@ -52,7 +72,7 @@ export async function sendOtpEmail(to, code, expiryMinutes, purpose = 'register'
   const reset = purpose === 'reset'
 
   // Console fallback: no SMTP configured
-  if (!transport) {
+  if (!transport && !config.mail.brevoKey) {
     console.log('')
     console.log(
       reset
@@ -72,9 +92,8 @@ export async function sendOtpEmail(to, code, expiryMinutes, purpose = 'register'
     ? 'If you did not ask to reset your password, you can ignore this email. Your password stays the same.'
     : 'If you did not request this, you can ignore this email.'
 
-  await transport.sendMail({
-    from: config.mail.from,
-    to,
+  await deliver(transport, { 
+    to, 
     subject,
     text: `${lead} ${code}. It expires in ${expiryMinutes} minutes. ${ignore}`,
     html: `
@@ -94,7 +113,7 @@ export async function sendOtpEmail(to, code, expiryMinutes, purpose = 'register'
 export async function sendPasswordChangedEmail(to) {
   const transport = getTransporter()
 
-  if (!transport) {
+  if (!transport && !config.mail.brevoKey) {
     console.log('')
     console.log(`  EchoBoard notice (console fallback): the password of ${to} was just changed.`)
     console.log('')
@@ -105,9 +124,8 @@ export async function sendPasswordChangedEmail(to) {
     'The password of your EchoBoard account was just changed, and you were logged out on your other devices. ' +
     'If this was not you, reset your password again right away.'
 
-  await transport.sendMail({
-    from: config.mail.from,
-    to,
+  await deliver(transport, { 
+    to, 
     subject: 'Your EchoBoard password was changed',
     text,
     html: `

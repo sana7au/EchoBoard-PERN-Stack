@@ -12,7 +12,7 @@ import { io } from 'socket.io-client'
 
 // Empty means "the same address as the page" (Vite forwards /socket.io to the server in development).
 // For a separate API host (H41) set VITE_SOCKET_URL, for example https://your-api.onrender.com
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || undefined
+const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL || undefined
 const IDLE_DISCONNECT_MS = 3000
 
 let socket = null

@@ -3,6 +3,8 @@
 
 const TOKEN_KEY = 'echoboard_token'
 
+export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+
 export const tokenStore = {
   get() {
     try {
@@ -60,7 +62,7 @@ export async function api(path, { method = 'GET', body, auth = true, silent = fa
   let response
 
   try {
-    response = await fetch(`/api${path}`, {
+    response = await fetch(`${API_BASE}/api${path}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,

@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 // Always load server/.env no matter which folder the command is run from
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true })
+dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true, override: true })
 
-const required = ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT', 'JWT_SECRET', 'HMAC_SECRET']
+const databaseUrl = (process.env.DATABASE_URL || '').trim()
+const required = ['JWT_SECRET', 'HMAC_SECRET', ...(databaseUrl ? [] : ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT'])]
 const missing = required.filter((key) => !process.env[key])
 
 if (missing.length > 0) {
@@ -43,11 +44,13 @@ const config = {
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
+    url: databaseUrl,
+    ssl: process.env.DB_SSL === 'true' || /sslmode=require/.test(databaseUrl),
   db: {
     user: process.env.DB_USER,
     host: process.env.DB_HOST,
     database: process.env.DB_NAME,
-    password: String(process.env.DB_PASSWORD),
+    password: String(process.env.DB_PASSWORD || ''),
     port: toInt(process.env.DB_PORT, 5432)
   },
   jwt: {
@@ -73,6 +76,7 @@ const config = {
     port: toInt(process.env.SMTP_PORT, 587),
     user: process.env.SMTP_USER || '',
     pass: process.env.SMTP_PASS || '',
+    brevoKey: (process.env.BREVO_API_KEY || '').trim(),
     // Gmail and most providers only accept the address that signed in, so it is the default sender
     from:
       process.env.MAIL_FROM ||

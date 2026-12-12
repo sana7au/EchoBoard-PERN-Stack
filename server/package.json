@@ -8,7 +8,8 @@
     "db:reset": "node src/db/reset.js",
     "seed": "node src/db/seed.js",
     "mail:check": "node src/db/mailCheck.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "db:init": "node src/db/init.js",
+    "test": "node --test tests/smoke.test.js"
   },
   "description": "",
   "main": "index.js",

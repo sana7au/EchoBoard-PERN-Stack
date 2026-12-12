@@ -1,5 +1,5 @@
-import { ApiError, tokenStore } from './api.js'
 import { filtersToQuery } from './analyticsFilters.js'
+import { API_BASE, ApiError, tokenStore } from './api.js'
 
 const FALLBACK_NAME = 'echoboard-feedback.csv'
 
@@ -28,7 +28,7 @@ export async function downloadCsv(filters, format = 'csv') {
   let response
 
   try {
-      response = await fetch(`/api/staff/export.${format === 'pdf' ? 'pdf' : 'csv'}${query ? `?${query}` : ''}`, {
+      response = await fetch(`${API_BASE}/api/staff/export.${format === 'pdf' ? 'pdf' : 'csv'}${query ? `?${query}` : ''}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {}
     })
   } catch {

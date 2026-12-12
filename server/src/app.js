@@ -4,7 +4,6 @@ import helmet from 'helmet'
 import sequelize from './db/sequelize.js'
 import config from './config/env.js'
 import authRouter from './routes/auth.js'
-import testRouter from './routes/test.js'
 import postsRouter from './routes/posts.js'
 import mapRouter from './routes/map.js'
 import pollsRouter from './routes/polls.js'
@@ -22,6 +21,7 @@ import staffExportPdfRouter from './routes/staffExportPdf.js'
 import searchRouter from './routes/search.js'
 
 const app = express()
+app.set('trust proxy', 1)
 
 // Security headers
 app.use(helmet())
@@ -90,11 +90,6 @@ app.use('/api/staff', staffExportPdfRouter)
 app.use('/api/staff', adminRouter)
 app.use('/api/staff', staffRouter)
 app.use('/api', mapRouter)
-
-// Temporary guard test routes (removed in H40, never mounted in production)
-if (config.nodeEnv !== 'production') {
-  app.use('/api/test', testRouter)
-}
 
 // Unknown API routes and all errors use the standard error shape
 app.use('/api', notFound)
