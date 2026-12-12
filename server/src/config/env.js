@@ -44,9 +44,9 @@ const config = {
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
+  db: {
     url: databaseUrl,
     ssl: process.env.DB_SSL === 'true' || /sslmode=require/.test(databaseUrl),
-  db: {
     user: process.env.DB_USER,
     host: process.env.DB_HOST,
     database: process.env.DB_NAME,
