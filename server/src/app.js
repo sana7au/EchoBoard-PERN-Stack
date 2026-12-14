@@ -53,6 +53,14 @@ app.use(
 
 app.use(express.json({ limit: '100kb' }))
 
+app.get('/', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    service: 'echoboard-api',
+    health: '/api/health'
+  })
+})
+
 // Health check route
 app.get('/api/health', async (req, res) => {
   try {

@@ -3,7 +3,7 @@
 
 const TOKEN_KEY = 'echoboard_token'
 
-export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+export const API_BASE = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
 
 export const tokenStore = {
   get() {
@@ -96,6 +96,10 @@ export async function api(path, { method = 'GET', body, auth = true, silent = fa
     }
 
     throw new ApiError(response.status, code, message, details)
+  }
+
+  if (data === null) {
+    throw new ApiError(response.status, 'INVALID_RESPONSE', 'Unexpected response from server. Check VITE_API_URL.')
   }
 
   return data

@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-// Always load server/.env no matter which folder the command is run from
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true, override: true })
+// Always load server/.env locally without overriding platform-injected variables (e.g. Railway)
+dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true })
 
 const databaseUrl = (process.env.DATABASE_URL || '').trim()
 const required = ['JWT_SECRET', 'HMAC_SECRET', ...(databaseUrl ? [] : ['DB_USER', 'DB_HOST', 'DB_NAME', 'DB_PASSWORD', 'DB_PORT'])]
@@ -42,7 +42,7 @@ const config = {
   port: toInt(process.env.PORT, 5000),
   clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean),
   db: {
     url: databaseUrl,
