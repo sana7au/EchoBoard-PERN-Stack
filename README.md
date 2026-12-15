@@ -31,7 +31,6 @@ EchoBoard is an anonymous campus feedback platform built as a full-stack PERN ap
 21. [Known Limitations](#21-known-limitations)
 22. [Future Improvements](#22-future-improvements)
 23. [Project Statistics](#24-project-statistics)
-24. [Screenshots](#26-screenshots)
  
 ---
  
@@ -959,33 +958,6 @@ Notes: the tests assume the feed already contains at least one published post an
 | Seeded data | 6 departments, 9 buildings, 3 demo accounts |
 | Roles | 4 (guest, student, moderator, admin) |
 | Cost of tools and services | Zero |
- 
----
- 
-## 24. Screenshots
- 
-Add screenshots to a `docs/screenshots/` folder and keep the file names below, so the report and this README stay in sync.
- 
-| Screen | File |
-| --- | --- |
-| Landing page | `docs/screenshots/01-landing.png` |
-| Home overview | `docs/screenshots/02-home.png` |
-| Gate modal (email hint and OTP) | `docs/screenshots/03-gate.png` |
-| Feedback feed | `docs/screenshots/04-feed.png` |
-| Post form with masking | `docs/screenshots/05-post-form.png` |
-| Polls with live results | `docs/screenshots/06-polls.png` |
-| Campus map and building panel | `docs/screenshots/07-map.png` |
-| Issue detail with timeline | `docs/screenshots/08-issue.png` |
-| Moderation queue | `docs/screenshots/09-moderation.png` |
-| Analytics dashboard and heatmap | `docs/screenshots/10-analytics.png` |
-| Users and roles | `docs/screenshots/11-users.png` |
-| Audit log | `docs/screenshots/12-audit.png` |
- 
-Example of embedding once the files exist:
- 
-```markdown
-![Analytics dashboard](docs/screenshots/10-analytics.png)
-```
  
 ---
  
