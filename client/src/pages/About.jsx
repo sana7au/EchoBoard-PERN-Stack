@@ -84,7 +84,7 @@ const ACCESS_ROWS = [
   ['Moderation queue and pseudonym bans', 'no', 'no', 'yes', 'yes'],
   ['Merge or split issues', 'no', 'no', 'yes', 'yes'],
   ['Change issue status and post official responses', 'no', 'no', 'no', 'yes'],
-  ['Analytics, heatmap and CSV export', 'no', 'no', 'no', 'yes'],
+  ['Analytics, heatmap, CSV and PDF export', 'no', 'no', 'no', 'yes'],
   ['Manage roles and view the audit log', 'no', 'no', 'no', 'yes']
 ]
 
@@ -276,7 +276,7 @@ const LIMITS = [
   'Anonymity applies to other students and staff. An account exists for each user because the university email is verified.',
   'Anyone holding both the secret key and the users table could recompute the codes. The key is stored only in the server environment configuration, never in the database or in version control.',
   'All posts of one account share the same author code, which is required to limit abuse. No page or API displays it.',
-  'Account deletion is not available in the current version.'
+  'Deleting an account removes the sign-in details and notifications. The posts, me too votes and poll votes stay, because they were never linked to the account.'
 ]
 
 export function Privacy() {
@@ -432,20 +432,36 @@ const FAQ_GROUPS = [
     title: 'Getting started',
     items: [
       {
-        q: 'What if I forget my password?',
-        a: 'Choose Forgot password? in the login window and enter your email. A 6 digit code is sent to it. Enter the code and a new password that meets the password rules. The code expires after 10 minutes and allows 5 attempts. After the reset, log in with the new password. Logins on other devices end. An account created with Google can use the same steps to set a password.'
+        q: 'Do I need an account to use EchoBoard?',
+        a: 'No. Anyone can browse the feedback feed, polls, campus map and issues without signing in. Posting, me too, reporting and voting need a student account.'
       },
       {
         q: 'Who can post on EchoBoard?',
-        a: 'Students with a verified university email. The domain must end in .edu or in .edu followed by a country code, such as .edu.pk. Other users can browse but cannot post, vote, report or say me too.'
+        a: 'Students with a verified university email. The domain must end in .edu or in .edu followed by a country code, such as .edu.pk. A lookalike such as fake@edu.example.com does not count.'
+      },
+      {
+        q: 'What is a guest account?',
+        a: 'Signing up with a non-university email, such as Gmail, creates a guest account after the 6 digit code is verified. A guest has the same view only access as a visitor, with a saved session. Locked actions show a lock and offer to verify a university email.'
       },
       {
         q: 'Can a guest account become a student account?',
         a: 'Yes. Choose Verify university email in the profile menu. After the verification code is entered, the same account becomes a student account.'
       },
       {
+        q: 'Can I sign in with Google?',
+        a: 'Yes, when the Sign in with Google button is shown. Google confirms the email address, so no code is needed. A Google account with a university email becomes a student account and any other Google email becomes a guest account.'
+      },
+      {
         q: 'What if the verification code does not arrive?',
         a: 'Check the spam folder and request a new code after the 60 second wait. A code expires after 10 minutes and allows 5 attempts.'
+      },
+      {
+        q: 'What are the password rules?',
+        a: 'A password needs 8 to 72 characters with an upper case letter, a lower case letter, a number and a symbol. It cannot be a common password or contain the name part of the email. A strength meter shows which rules are still missing.'
+      },
+      {
+        q: 'What if I forget my password?',
+        a: 'Choose Forgot password? in the login window and enter your email. A 6 digit code is sent to it. Enter the code and a new password that meets the password rules. The code expires after 10 minutes and allows 5 attempts. After the reset, log in with the new password. Logins on other devices end. An account created with Google can use the same steps to set a password.'
       }
     ]
   },
@@ -454,12 +470,24 @@ const FAQ_GROUPS = [
     title: 'Posting feedback',
     items: [
       {
+        q: 'What can I write feedback about?',
+        a: 'Choose a category (course, facility, event, faculty or other), a target such as CS-332, Library or Cafeteria, a rating from 1 to 5 and text of up to 1000 characters. A building, floor and room are optional.'
+      },
+      {
         q: 'Can staff see who wrote a post?',
         a: 'No. A post is stored under a one-way author code, never under the account. No page and no API returns that code.'
       },
       {
+        q: 'Can I write the name of a teacher?',
+        a: 'Please do not. A title followed by a name, such as Dr. or Prof., is replaced with [hidden], but masking cannot catch every name. Use the Faculty category and a course target such as CS-332 instead.'
+      },
+      {
+        q: 'How is the sentiment of a post decided?',
+        a: 'The star rating counts for 60 percent and the words of the text count for 40 percent. The result is shown as positive, neutral or negative with an icon and a label. If scoring ever fails, the post is saved as neutral and posting is not blocked.'
+      },
+      {
         q: 'Can a post be edited or deleted?',
-        a: 'Yes, within 10 minutes of posting. The remaining time is shown in My posts.'
+        a: 'Yes, within 10 minutes of posting. The remaining time is shown in My posts. After that the post is final.'
       },
       {
         q: 'Are there posting limits?',
@@ -472,6 +500,14 @@ const FAQ_GROUPS = [
       {
         q: 'What are me too and report?',
         a: 'Me too shows that the user shares the problem. Report sends a post to the moderators with a reason. Each can be used once per post, and me too can also be used once per issue.'
+      },
+      {
+        q: 'Where can I see everything I have done?',
+        a: 'My posts lists your own posts with the edit countdown. My activity shows your posts, your me too votes, the issues you support and the polls you voted in. Only you can see these pages.'
+      },
+      {
+        q: 'How do I find a post, issue or poll?',
+        a: 'Use the search icon in the top bar. It searches posts, issues, polls and buildings. The feedback page also has filters for category, sentiment and building, and sorting by newest, oldest or most supported.'
       }
     ]
   },
@@ -481,15 +517,23 @@ const FAQ_GROUPS = [
     items: [
       {
         q: 'How are posts grouped into issues?',
-        a: 'A new post is compared with open issues about the same building or target from the last 30 days. If the text is similar enough, it joins that issue. Moderators can merge or split issues to correct the grouping.'
+        a: 'A new post is compared with open issues about the same building or target from the last 30 days. If the text is similar enough, it joins that issue. Two similar posts that are not yet in an issue create a new one. Moderators can merge or split issues to correct the grouping.'
+      },
+      {
+        q: 'What does an issue page show?',
+        a: 'The number of reports, the average sentiment, the date of the first report and a weekly trend. It also lists the supporting posts, the official responses and a timeline of every status change with the response time and the resolution time.'
       },
       {
         q: 'What do the issue statuses mean?',
-        a: 'Open: reported, not yet answered. Acknowledged: seen by the university. In progress: work has started. Resolved: fixed. Only admins change a status, and every change is recorded in the timeline.'
+        a: 'Open: reported, not yet answered. Acknowledged: seen by the university. In progress: work has started. Resolved: fixed. Only admins change a status, and every change is recorded in the timeline. Reopening a resolved issue needs a reason.'
+      },
+      {
+        q: 'What is the Wall of fixes?',
+        a: 'A tab on the Issues page that lists resolved issues, so students can see which problems were fixed and how long it took.'
       },
       {
         q: 'How are users notified of changes?',
-        a: 'The notification bell shows a badge when an issue that the user supported, or that contains the user’s post, changes status or receives an official response. It refreshes every 30 seconds.'
+        a: 'The notification bell shows a badge when an issue that the user supported, or that contains the user’s post, changes status or receives an official response. It refreshes every 30 seconds. Each event notifies a person once.'
       }
     ]
   },
@@ -498,12 +542,28 @@ const FAQ_GROUPS = [
     title: 'Polls and the map',
     items: [
       {
+        q: 'Who can create a poll?',
+        a: 'Moderators and admins. A poll has a question, 2 to 6 options, single or multiple choice, a target (whole campus, department, course or facility), an optional start time and a closing time. It closes automatically at the closing time, and staff can also close it early.'
+      },
+      {
         q: 'Can anyone see how a user voted?',
         a: 'No. A vote is stored under a poll code that is different for every poll, and a unique constraint prevents a second vote.'
       },
       {
+        q: 'Do poll results update live?',
+        a: 'Yes, for polls that show results while they are open. Open the same poll in two windows and a new vote appears in the other window within about a second.'
+      },
+      {
         q: 'Why are some poll results not visible?',
         a: 'The creator of a poll can hide results until it closes. For those polls the server sends no results before the closing time. A department breakdown appears only when the department has at least 5 voters.'
+      },
+      {
+        q: 'What do the pins on the map mean?',
+        a: 'Each pin is a building. Nearby buildings merge into a numbered bubble when zoomed out. The colour and the shape both show the average sentiment, so the map is readable without colour: a circle with a check is positive, a square with a dash is neutral and a triangle is negative.'
+      },
+      {
+        q: 'Can I filter the map?',
+        a: 'Yes. Filter by category, sentiment, issue status and date range. The filters are kept in the address bar, so a filtered map can be shared as a link. Selecting a building opens a panel with its issue counts, its most common complaint and its recent posts.'
       },
       {
         q: 'Does the map store a user’s location?',
@@ -520,12 +580,24 @@ const FAQ_GROUPS = [
         a: 'Only an admin can change a role, from the Users and roles page. The account must have a verified university email, an admin cannot change their own role, and each change is recorded in the audit log.'
       },
       {
+        q: 'What can moderators do?',
+        a: 'Moderators review held and reported posts (approve, reject or ban a pseudonym), merge or split issues, and create and manage polls. They never see author codes.'
+      },
+      {
+        q: 'What do admins see in analytics?',
+        a: 'Total feedback, open issues, resolution rate, average response time, a weekly sentiment trend, issues by department, top unresolved issues and a heatmap of sentiment by department and week. Filters apply to every chart, and the view can be exported as CSV or PDF without any identity columns.'
+      },
+      {
+        q: 'Why do some heatmap cells show n<5?',
+        a: 'A cell with fewer than 5 posts is hidden so that a small group cannot be identified. The same minimum applies to poll breakdowns and the average mood of the week.'
+      },
+      {
         q: 'What does the audit log contain?',
-        a: 'Every staff action: approvals, rejections, bans, merges, splits, status changes, official responses and role changes. It lists the staff member and the target, never the author of a post.'
+        a: 'Every staff action: approvals, rejections, bans, merges, splits, status changes, official responses, poll changes and role changes. It lists the staff member and the target, never the author of a post.'
       },
       {
         q: 'Can an account be deleted?',
-        a: 'Account deletion is not available in the current version.'
+        a: 'Yes. Open Account from the profile menu, choose Delete my account and type your email to confirm. Your sign-in details and notifications are removed. Your posts, me too votes and poll votes stay, because nothing links them to you. The only admin cannot delete the account until another admin exists, and an account that was banned cannot be deleted.'
       }
     ]
   }
