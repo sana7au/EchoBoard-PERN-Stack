@@ -4,11 +4,6 @@
  
 EchoBoard is an anonymous campus feedback platform built as a full-stack PERN application (PostgreSQL, Express, React, Node.js). Verified students post feedback about courses, facilities, faculty and events under a one-way pseudonym. The system scores sentiment, groups similar complaints into a single issue, pins issues on a campus map, runs anonymous polls with live results, and gives staff a console for moderation, analytics and accountability.
  
-> Course: Full Stack Development (CS301L), BS Computer Science, Air University, Aerospace and Aviation Campus, Kamra
-> Activity: Complex Computing Activity (CCA), Fall 2026
-> CLO mapping: CLO-1 (GA-4, C3) and CLO-2 (GA-6, C3)
-> Instructor: M. Fahad Qasim (Demonstrator)
- 
 ---
  
 ## Table of Contents
@@ -35,10 +30,8 @@ EchoBoard is an anonymous campus feedback platform built as a full-stack PERN ap
 20. [Technical Challenges and Solutions](#20-technical-challenges-and-solutions)
 21. [Known Limitations](#21-known-limitations)
 22. [Future Improvements](#22-future-improvements)
-23. [CCA Requirement Mapping](#23-cca-requirement-mapping)
-24. [Project Statistics](#24-project-statistics)
-25. [Team and Collaboration](#25-team-and-collaboration)
-26. [Screenshots](#26-screenshots)
+23. [Project Statistics](#24-project-statistics)
+24. [Screenshots](#26-screenshots)
  
 ---
  
@@ -948,22 +941,7 @@ Notes: the tests assume the feed already contains at least one published post an
  
 ---
  
-## 23. CCA Requirement Mapping
- 
-| CCA requirement | Marks | Where it is satisfied |
-| --- | :---: | --- |
-| Task 1: problem, users, features, admin needs, technology justification | 3 | Sections 2, 3, 4, 5 and 11 |
-| Frontend and SPA | 4 | React 19 SPA with 65 components, 25 pages, hooks, context, routing, forms with validation, search, filters and responsive design (sections 4 and 14) |
-| Backend and server-side | 4 | Express REST API with 14 route modules, business logic utilities, zod validation, a central error format, jobs and Socket.io (sections 6 and 13) |
-| Database design and integration | 3 | PostgreSQL with 18 related tables, constraints, indexes, transactions and the Sequelize ORM (section 8) |
-| Authentication, authorization and security | 2 | OTP verification, JWT, bcrypt, three role levels, server side role checks, Helmet, CORS, rate limits, masking and anonymity hashes (sections 9 and 10) |
-| Administrative panel | 3 | Staff Console with moderation, audit log, analytics dashboard and heatmap, user and role management, poll management, exports and issue management (section 11) |
-| External services and integration | 1 | Google sign-in, SMTP or Brevo email, OpenStreetMap with Leaflet, Socket.io, sentiment analysis, PDF generation (section 12) |
-| Collaboration, testing, documentation and viva | 5 | Sections 19, 20, 24, 25 and 26, plus the project report |
- 
----
- 
-## 24. Project Statistics
+## 23. Project Statistics
  
 | Metric | Value |
 | --- | --- |
@@ -984,24 +962,7 @@ Notes: the tests assume the feed already contains at least one published post an
  
 ---
  
-## 25. Team and Collaboration
- 
-| Name | Registration No. | Responsibilities |
-| --- | --- | --- |
-| Sana Fatima | 245207 | _Add the areas you owned, for example backend, database, frontend, testing_ |
-| _Team member 2_ | _Reg. No._ | _Responsibilities_ |
-| _Team member 3_ | _Reg. No._ | _Responsibilities_ |
- 
-Collaboration approach (edit to match what the team actually did):
- 
-* Work was planned in modules and built in short, focused blocks, one module per block.
-* Each finished block was checked against a "done when" test before moving on, and committed with the block name.
-* Shared conventions kept the code consistent: one route file per module, one page file per screen, the same error shape, and the same validation pattern in every route.
-* Code review and pair debugging were used for security sensitive parts such as anonymity hashes, voting and role guards.
- 
----
- 
-## 26. Screenshots
+## 24. Screenshots
  
 Add screenshots to a `docs/screenshots/` folder and keep the file names below, so the report and this README stay in sync.
  
